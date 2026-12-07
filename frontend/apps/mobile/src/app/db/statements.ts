@@ -107,6 +107,23 @@ export const SCHEMA_STATEMENTS: string[] = [
     created_at_utc TEXT NOT NULL,
     updated_at_utc TEXT NOT NULL
   );`,
+  // Schritt 10 (Design D3): Konfliktereignisse der Synchronisation —
+  // ein Eintrag pro Ereignis (Host-Ablehnung, Überlagerung, Herkunfts-/
+  // Generationswechsel). `booking_id` ist NULLBAR (Herkunfts-/Generations-
+  // konflikte können buktionslos sein); `ON DELETE CASCADE` — mit der
+  // Buchung fällt ihre Konflikthistorie (Abort verwirft sie bewusst).
+  // `operation_id` trägt KEINE FK: die Outbox-Zeile kann verworfen
+  // sein, der Konflikt bleibt bis zur Auflösung sichtbar (Kontext
+  // steckt in `conflict_json`).
+  `CREATE TABLE IF NOT EXISTS sync_conflicts (
+    id TEXT PRIMARY KEY,
+    booking_id TEXT REFERENCES bookings(id) ON DELETE CASCADE,
+    operation_id TEXT,
+    reason TEXT NOT NULL,
+    conflict_json TEXT NOT NULL,
+    created_at_utc TEXT NOT NULL,
+    resolved_at_utc TEXT
+  );`,
 ];
 
 /** Meta-Wert setzen; bei bestehendem Key wird der Wert ersetzt (Upsert). */
@@ -206,8 +223,7 @@ export const SELECT_OUTBOX_QUEUED =
   'SELECT operation_id, device_id, type, booking_id, payload, payload_hash, expected_base_revision, created_at_utc FROM outbox WHERE status = ? ORDER BY created_at_utc ASC, operation_id ASC';
 
 /** Anzahl queued Outbox-Zeilen. Values: `['queued']`. */
-export const COUNT_OUTBOX_QUEUED =
-  'SELECT COUNT(*) AS n FROM outbox WHERE status = ?';
+export const COUNT_OUTBOX_QUEUED = 'SELECT COUNT(*) AS n FROM outbox WHERE status = ?';
 
 /**
  * Komplette Outbox-Zeile nach Operation-ID (CAS-Vorabfrage, Review-
@@ -259,9 +275,58 @@ export const UPDATE_OUTBOX_CONFIRMED =
 export const UPDATE_OUTBOX_REJECTED =
   'UPDATE outbox SET status = ?, status_reason = ?, updated_at_utc = ? WHERE operation_id = ? AND status = ? AND payload_hash = ?';
 
+// ---------- Sync-Konflikte (Schritt 10, Design D3) ----------
+
+/**
+ * Konflikteintrag anlegen (Schritt 10, Design D3): ein Eintrag pro
+ * Konfliktereignis. `booking_id`/`operation_id` dürfen NULL sein
+ * (Herkunfts-/Generationskonflikte sind nicht buktionsgebunden).
+ * Values:
+ * `[id, bookingId, operationId, reason, conflictJson, createdAtUtc, null]`.
+ */
+export const INSERT_SYNC_CONFLICT =
+  'INSERT INTO sync_conflicts (id, booking_id, operation_id, reason, conflict_json, created_at_utc, resolved_at_utc) VALUES (?, ?, ?, ?, ?, ?, ?)';
+
+/**
+ * Konflikteintrag nach Id laden (Vorabfrage des Auflösungs-CAS in
+ * `SyncConflictsRepository.resolve` — Vorabfrage und CAS-Statement
+ * laufen in derselben Schreibtransaktion).
+ */
+export const SELECT_SYNC_CONFLICT_BY_ID =
+  'SELECT id, booking_id, operation_id, reason, conflict_json, created_at_utc, resolved_at_utc FROM sync_conflicts WHERE id = ?';
+
+/**
+ * Konflikteinträge einer Buchung, neuestes zuerst
+ * (`created_at_utc` absteigend, dann `id` absteigend — deterministische
+ * Reihenfolge bei gleichem Zeitstempel).
+ */
+export const SELECT_SYNC_CONFLICTS_BY_BOOKING =
+  'SELECT id, booking_id, operation_id, reason, conflict_json, created_at_utc, resolved_at_utc FROM sync_conflicts WHERE booking_id = ? ORDER BY created_at_utc DESC, id DESC';
+
+/** Alle Konflikteinträge, neuestes zuerst (UI-Liste, Schritt 10 Batch 3). */
+export const SELECT_SYNC_CONFLICTS_ALL =
+  'SELECT id, booking_id, operation_id, reason, conflict_json, created_at_utc, resolved_at_utc FROM sync_conflicts ORDER BY created_at_utc DESC, id DESC';
+
+/**
+ * Anzahl UNGELÖSTER Konflikteinträge einer Buchung
+ * (`resolved_at_utc IS NULL`) — Schreibschutz-Prüfung in
+ * `BookingsRepository.loadEditable` (Check und Write laufen in
+ * derselben Schreibtransaktion).
+ */
+export const COUNT_UNRESOLVED_SYNC_CONFLICTS_BY_BOOKING =
+  'SELECT COUNT(*) AS n FROM sync_conflicts WHERE booking_id = ? AND resolved_at_utc IS NULL';
+
+/**
+ * Konflikteintrag als aufgelöst markieren (CAS auf
+ * `resolved_at_utc IS NULL`): bereits gelöste Einträge bleiben
+ * unverändert (0 Zeilen ist kein Fehler).
+ * Values: `[nowIso, conflictId]`.
+ */
+export const UPDATE_SYNC_CONFLICT_RESOLVED =
+  'UPDATE sync_conflicts SET resolved_at_utc = ? WHERE id = ? AND resolved_at_utc IS NULL';
+
 /** Fachrevision der Buchung aus der Push-Antwort (Design D6). */
-export const UPDATE_BOOKING_BASE_REVISION =
-  'UPDATE bookings SET base_revision = ? WHERE id = ?';
+export const UPDATE_BOOKING_BASE_REVISION = 'UPDATE bookings SET base_revision = ? WHERE id = ?';
 
 /** Entwurf anlegen oder ersetzen (created_at_utc bleibt bei bestehendem Entwurf erhalten). */
 export const UPSERT_DRAFT =
@@ -306,8 +371,7 @@ export const INSERT_SNAPSHOT_TAX_CATEGORY =
 export const SELECT_SNAPSHOT_ACCOUNTS =
   'SELECT id, name, type, is_interest_bearing, status, base_revision FROM accounts';
 /** Alle Snapshot-Pools (vollständige Zeilen). */
-export const SELECT_SNAPSHOT_POOLS =
-  'SELECT id, name, status, base_revision FROM pools';
+export const SELECT_SNAPSHOT_POOLS = 'SELECT id, name, status, base_revision FROM pools';
 /** Alle Snapshot-Kategorien (vollständige Zeilen). */
 export const SELECT_SNAPSHOT_CATEGORIES =
   'SELECT id, name, parent_id, status, base_revision, tax_preset_json FROM categories';

@@ -1,6 +1,7 @@
 import type { SqlSet } from './statements';
 import {
   COUNT_OUTBOX_QUEUED,
+  COUNT_UNRESOLVED_SYNC_CONFLICTS_BY_BOOKING,
   DELETE_BOOKING,
   DELETE_DRAFT,
   DELETE_OUTBOX,
@@ -16,6 +17,7 @@ import {
   INSERT_SNAPSHOT_POOL,
   INSERT_SNAPSHOT_TAX_CATEGORY,
   INSERT_SPLIT,
+  INSERT_SYNC_CONFLICT,
   SELECT_ACCOUNT_STATUSES,
   SELECT_BOOKING_BY_ID,
   SELECT_CATEGORY_STATUSES,
@@ -33,6 +35,9 @@ import {
   SELECT_DRAFT_BY_ID,
   SELECT_OUTBOX_BY_BOOKING,
   SELECT_SPLITS_BY_BOOKING,
+  SELECT_SYNC_CONFLICT_BY_ID,
+  SELECT_SYNC_CONFLICTS_ALL,
+  SELECT_SYNC_CONFLICTS_BY_BOOKING,
   UPSERT_DRAFT,
   UPDATE_BOOKING,
   UPDATE_BOOKING_BASE_REVISION,
@@ -40,6 +45,7 @@ import {
   UPDATE_OUTBOX_PAYLOAD,
   UPDATE_OUTBOX_REJECTED,
   UPDATE_OUTBOX_SENDING,
+  UPDATE_SYNC_CONFLICT_RESOLVED,
 } from './statements';
 
 /**
@@ -216,7 +222,23 @@ export interface FakeTableSnapshot {
   splits: Map<string, FakeSplitRow>;
   outbox: Map<string, FakeOutboxRow>;
   drafts: Map<string, FakeDraftRow>;
+  /** Schritt 10 (Design D3): Konflikteinträge, Key = id. */
+  syncConflicts: Map<string, FakeSyncConflictRow>;
   schemaStatementsExecuted: boolean;
+}
+
+/**
+ * Konflikteintrag (Schritt 10, Design D3; spiegelt die Spalten 1:1,
+ * snake_case). `booking_id`/`operation_id` sind NULLBAR.
+ */
+export interface FakeSyncConflictRow {
+  id: string;
+  booking_id: string | null;
+  operation_id: string | null;
+  reason: string;
+  conflict_json: string;
+  created_at_utc: string;
+  resolved_at_utc: string | null;
 }
 
 /** Entwurf (spiegelt die Batch-A-Spalten 1:1, snake_case). */
@@ -259,6 +281,8 @@ export interface CapacitorSqliteFakeState {
   outbox: Map<string, FakeOutboxRow>;
   /** Batch-B-Tabellenspeicher: Entwürfe, Key = id. */
   drafts: Map<string, FakeDraftRow>;
+  /** Schritt-10-Tabellenspeicher: Konflikteinträge, Key = id. */
+  syncConflicts: Map<string, FakeSyncConflictRow>;
   /** Alle erfolgreich ausgeführten executeSet-Batches, in Reihenfolge. */
   executedSets: FakeExecuteSetBatch[];
   /**
@@ -332,6 +356,7 @@ export const dbState: CapacitorSqliteFakeState = vi.hoisted(() => {
     splits: new Map<string, FakeSplitRow>(),
     outbox: new Map<string, FakeOutboxRow>(),
     drafts: new Map<string, FakeDraftRow>(),
+    syncConflicts: new Map<string, FakeSyncConflictRow>(),
     // Nur Typ-Referenzen (werden zur Laufzeit eliminiert) — kein
     // Hoisting-Problem mit vi.hoisted.
     executedSets: [] as FakeExecuteSetBatch[],
@@ -365,6 +390,7 @@ export const dbState: CapacitorSqliteFakeState = vi.hoisted(() => {
       state.splits.clear();
       state.outbox.clear();
       state.drafts.clear();
+      state.syncConflicts.clear();
       state.executedSets.length = 0;
       state.queryLog.length = 0;
       state.schemaStatementsExecuted = false;
@@ -405,15 +431,14 @@ type StateTables = Pick<
   | 'splits'
   | 'outbox'
   | 'drafts'
+  | 'syncConflicts'
   | 'schemaStatementsExecuted'
   | 'foreignKeys'
   | 'outboxHasStatusReasonColumn'
 >;
 
 function constraintError(table: string, column: string, value: string): Error {
-  return new Error(
-    `SQLITE_CONSTRAINT_PRIMARYKEY: ${table}.${column} ${value} bereits vorhanden`,
-  );
+  return new Error(`SQLITE_CONSTRAINT_PRIMARYKEY: ${table}.${column} ${value} bereits vorhanden`);
 }
 
 /**
@@ -426,22 +451,18 @@ function takeSnapshot(state: StateTables): FakeTableSnapshot {
     accounts: new Map([...state.accounts].map(([key, row]) => [key, { ...row }])),
     pools: new Map([...state.pools].map(([key, row]) => [key, { ...row }])),
     categories: new Map([...state.categories].map(([key, row]) => [key, { ...row }])),
-    taxCategories: new Map(
-      [...state.taxCategories].map(([key, row]) => [key, { ...row }]),
-    ),
+    taxCategories: new Map([...state.taxCategories].map(([key, row]) => [key, { ...row }])),
     bookings: new Map([...state.bookings].map(([key, row]) => [key, { ...row }])),
     splits: new Map([...state.splits].map(([key, row]) => [key, { ...row }])),
     outbox: new Map([...state.outbox].map(([key, row]) => [key, { ...row }])),
     drafts: new Map([...state.drafts].map(([key, row]) => [key, { ...row }])),
+    syncConflicts: new Map([...state.syncConflicts].map(([key, row]) => [key, { ...row }])),
     schemaStatementsExecuted: state.schemaStatementsExecuted,
   };
 }
 
 /** Snapshot aus takeSnapshot() wiederherstellen. */
-function restoreSnapshot(
-  state: StateTables,
-  snapshot: FakeTableSnapshot,
-): void {
+function restoreSnapshot(state: StateTables, snapshot: FakeTableSnapshot): void {
   state.meta = snapshot.meta;
   state.accounts = snapshot.accounts;
   state.pools = snapshot.pools;
@@ -451,6 +472,7 @@ function restoreSnapshot(
   state.splits = snapshot.splits;
   state.outbox = snapshot.outbox;
   state.drafts = snapshot.drafts;
+  state.syncConflicts = snapshot.syncConflicts;
   state.schemaStatementsExecuted = snapshot.schemaStatementsExecuted;
 }
 
@@ -463,11 +485,7 @@ function restoreSnapshot(
  * `PRAGMA foreign_keys = ON`: innerhalb einer Transaktion wirkungslos,
  * außerhalb wirksam.
  */
-function applySet(
-  state: StateTables,
-  set: SqlSet,
-  inTransaction: boolean,
-): void {
+function applySet(state: StateTables, set: SqlSet, inTransaction: boolean): void {
   // `values` wird an der executeSet-Grenze geprüft (Android-Contract);
   // defensive Wiederholung, damit applySet auch isoliert sicher bleibt.
   const { statement, values } = set;
@@ -500,16 +518,8 @@ function applySet(
   }
   // ── Batch B: Buchungen ────────────────────────────────────────────────
   if (stmt === normalize(INSERT_BOOKING)) {
-    const [
-      id,
-      date,
-      type,
-      accountId,
-      totalAmountCents,
-      note,
-      baseRevision,
-      createdAtUtc,
-    ] = values as (string | number | null)[];
+    const [id, date, type, accountId, totalAmountCents, note, baseRevision, createdAtUtc] =
+      values as (string | number | null)[];
     for (const [column, value] of [
       ['date', date],
       ['type', type],
@@ -534,19 +544,13 @@ function applySet(
       total_amount_cents: Number(totalAmountCents),
       note: note === null || note === undefined ? null : String(note),
       base_revision:
-        baseRevision === null || baseRevision === undefined
-          ? null
-          : Number(baseRevision),
+        baseRevision === null || baseRevision === undefined ? null : Number(baseRevision),
       created_at_utc: String(createdAtUtc),
     });
     return;
   }
   if (stmt === normalize(UPDATE_BOOKING)) {
-    const [date, totalAmountCents, accountId, note, id] = values as (
-      | string
-      | number
-      | null
-    )[];
+    const [date, totalAmountCents, accountId, note, id] = values as (string | number | null)[];
     const row = state.bookings.get(String(id));
     if (!row) {
       return; // SQLite: 0 Zeilen, kein Fehler
@@ -581,6 +585,14 @@ function applySet(
         state.outbox.delete(operationId);
       }
     }
+    // ON DELETE CASCADE (Schritt 10, Design D3): Konflikteinträge
+    // fallen mit der Buchung — die Konflikthistorie gehört zur
+    // Buchung (Abort verwirft sie bewusst).
+    for (const [conflictId, conflict] of [...state.syncConflicts]) {
+      if (conflict.booking_id === id) {
+        state.syncConflicts.delete(conflictId);
+      }
+    }
     return;
   }
   // ── Batch B: Splits ───────────────────────────────────────────────────
@@ -605,9 +617,7 @@ function applySet(
       ['category_id', categoryId],
     ] as const) {
       if (value === null || value === undefined) {
-        throw new Error(
-          `SQLITE_CONSTRAINT_NOTNULL: NOT NULL constraint failed: splits.${column}`,
-        );
+        throw new Error(`SQLITE_CONSTRAINT_NOTNULL: NOT NULL constraint failed: splits.${column}`);
       }
     }
     if (state.foreignKeys && !state.bookings.has(String(bookingId))) {
@@ -625,18 +635,11 @@ function applySet(
       pool_id: String(poolId),
       category_id: String(categoryId),
       note: note === null || note === undefined ? null : String(note),
-      tax_relevant:
-        taxRelevant === null || taxRelevant === undefined
-          ? null
-          : Number(taxRelevant),
+      tax_relevant: taxRelevant === null || taxRelevant === undefined ? null : Number(taxRelevant),
       tax_category_id:
-        taxCategoryId === null || taxCategoryId === undefined
-          ? null
-          : String(taxCategoryId),
+        taxCategoryId === null || taxCategoryId === undefined ? null : String(taxCategoryId),
       tax_category_name:
-        taxCategoryName === null || taxCategoryName === undefined
-          ? null
-          : String(taxCategoryName),
+        taxCategoryName === null || taxCategoryName === undefined ? null : String(taxCategoryName),
       marked_amount_cents:
         markedAmountCents === null || markedAmountCents === undefined
           ? null
@@ -699,22 +702,11 @@ function applySet(
     // operationId, 'queued', 'rejected']` — änderbar sind `queued` und
     // `rejected`; die Korrektur setzt den Status zurück und leert den
     // Ablehnungsgrund.
-    const [
-      payload,
-      payloadHash,
-      status,
-      updatedAtUtc,
-      operationId,
-      statusQueued,
-      statusRejected,
-    ] = values as (string | number)[];
+    const [payload, payloadHash, status, updatedAtUtc, operationId, statusQueued, statusRejected] =
+      values as (string | number)[];
     const row = state.outbox.get(String(operationId));
     // WHERE operation_id = ? AND status IN (?, ?) → sonst 0 Zeilen (kein Fehler).
-    if (
-      !row ||
-      (row.status !== String(statusQueued) &&
-        row.status !== String(statusRejected))
-    ) {
+    if (!row || (row.status !== String(statusQueued) && row.status !== String(statusRejected))) {
       return;
     }
     // Row-Objekt ersetzen (Copy-Semantik wie echtes SQLite: früher
@@ -732,10 +724,7 @@ function applySet(
   if (stmt === normalize(UPDATE_OUTBOX_SENDING)) {
     // `['sending', nowIso, operationId, 'queued']` (Review-Befund P1):
     // atomare Send-Reservierung, Wächter `AND status = 'queued'`.
-    const [status, updatedAtUtc, operationId, queuedStatus] = values as (
-      | string
-      | number
-    )[];
+    const [status, updatedAtUtc, operationId, queuedStatus] = values as (string | number)[];
     const row = state.outbox.get(String(operationId));
     if (!row || row.status !== String(queuedStatus)) {
       return;
@@ -773,8 +762,9 @@ function applySet(
     // `['rejected', reason, nowIso, operationId, 'sending',
     // sentPayloadHash]` (Design D7, Review-Befund P1): Wächter Status
     // + Payload-Hash; `confirmed` geht nie zurück auf `rejected`.
-    const [status, reason, updatedAtUtc, operationId, sendingStatus, sentPayloadHash] =
-      values as (string | number)[];
+    const [status, reason, updatedAtUtc, operationId, sendingStatus, sentPayloadHash] = values as (
+      string | number
+    )[];
     const row = state.outbox.get(String(operationId));
     if (
       !row ||
@@ -817,10 +807,57 @@ function applySet(
     state.outbox.delete(String(values[0]));
     return;
   }
+  // ── Schritt 10: Sync-Konflikte (Design D3) ─────────────────────────
+  if (stmt === normalize(INSERT_SYNC_CONFLICT)) {
+    const [id, bookingId, operationId, reason, conflictJson, createdAtUtc, resolvedAtUtc] =
+      values as (string | null)[];
+    for (const [column, value] of [
+      ['reason', reason],
+      ['conflict_json', conflictJson],
+      ['created_at_utc', createdAtUtc],
+    ] as const) {
+      if (value === null || value === undefined) {
+        throw new Error(
+          `SQLITE_CONSTRAINT_NOTNULL: NOT NULL constraint failed: sync_conflicts.${column}`,
+        );
+      }
+    }
+    if (state.syncConflicts.has(String(id))) {
+      throw constraintError('sync_conflicts', 'id', String(id));
+    }
+    if (state.foreignKeys && bookingId !== null && !state.bookings.has(String(bookingId))) {
+      throw new Error(
+        `SQLITE_CONSTRAINT_FOREIGNKEY: FOREIGN KEY constraint failed: sync_conflicts.booking_id → bookings.id (${String(bookingId)})`,
+      );
+    }
+    state.syncConflicts.set(String(id), {
+      id: String(id),
+      booking_id: bookingId === null || bookingId === undefined ? null : String(bookingId),
+      operation_id: operationId === null || operationId === undefined ? null : String(operationId),
+      reason: String(reason),
+      conflict_json: String(conflictJson),
+      created_at_utc: String(createdAtUtc),
+      resolved_at_utc:
+        resolvedAtUtc === null || resolvedAtUtc === undefined ? null : String(resolvedAtUtc),
+    });
+    return;
+  }
+  if (stmt === normalize(UPDATE_SYNC_CONFLICT_RESOLVED)) {
+    const [resolvedAtUtc, id] = values as [string, string];
+    const conflict = state.syncConflicts.get(String(id));
+    // CAS auf resolved_at_utc IS NULL: bereits gelöste bleiben (0 Zeilen).
+    if (conflict === undefined || conflict.resolved_at_utc !== null) {
+      return;
+    }
+    state.syncConflicts.set(String(id), {
+      ...conflict,
+      resolved_at_utc: String(resolvedAtUtc),
+    });
+    return;
+  }
   // ── Batch B: Entwürfe ─────────────────────────────────────────────────
   if (stmt === normalize(UPSERT_DRAFT)) {
-    const [id, name, data, createdAtUtc, updatedAtUtc] =
-      values as (string | null)[];
+    const [id, name, data, createdAtUtc, updatedAtUtc] = values as (string | null)[];
     const existing = state.drafts.get(String(id));
     if (existing) {
       // Upsert: created_at_utc bleibt erhalten. Row-Objekt ersetzen
@@ -864,8 +901,7 @@ function applySet(
     return;
   }
   if (stmt === normalize(INSERT_SNAPSHOT_ACCOUNT)) {
-    const [id, name, type, isInterestBearing, status, baseRevision] =
-      values as (string | number)[];
+    const [id, name, type, isInterestBearing, status, baseRevision] = values as (string | number)[];
     for (const [column, value] of [
       ['name', name],
       ['type', type],
@@ -900,9 +936,7 @@ function applySet(
       ['base_revision', baseRevision],
     ] as const) {
       if (value === null || value === undefined) {
-        throw new Error(
-          `SQLITE_CONSTRAINT_NOTNULL: NOT NULL constraint failed: pools.${column}`,
-        );
+        throw new Error(`SQLITE_CONSTRAINT_NOTNULL: NOT NULL constraint failed: pools.${column}`);
       }
     }
     if (state.pools.has(String(id))) {
@@ -917,8 +951,7 @@ function applySet(
     return;
   }
   if (stmt === normalize(INSERT_SNAPSHOT_CATEGORY)) {
-    const [id, name, parentId, status, baseRevision, taxPresetJson] =
-      values as (string | null)[];
+    const [id, name, parentId, status, baseRevision, taxPresetJson] = values as (string | null)[];
     for (const [column, value] of [
       ['name', name],
       ['status', status],
@@ -940,15 +973,12 @@ function applySet(
       status: String(status),
       base_revision: Number(baseRevision),
       tax_preset_json:
-        taxPresetJson === null || taxPresetJson === undefined
-          ? null
-          : String(taxPresetJson),
+        taxPresetJson === null || taxPresetJson === undefined ? null : String(taxPresetJson),
     });
     return;
   }
   if (stmt === normalize(INSERT_SNAPSHOT_TAX_CATEGORY)) {
-    const [id, name, parentId, status, baseRevision] =
-      values as (string | null)[];
+    const [id, name, parentId, status, baseRevision] = values as (string | null)[];
     for (const [column, value] of [
       ['name', name],
       ['status', status],
@@ -996,9 +1026,7 @@ function runQuery(state: StateTables, statement: string, values: unknown[]): unk
   if (stmt === normalize(SELECT_BOOKING_LIST)) {
     // ORDER BY created_at_utc ASC, id ASC (Batch E, P5).
     const sourceRows = [...state.bookings.values()].sort(
-      (a, b) =>
-        a.created_at_utc.localeCompare(b.created_at_utc) ||
-        a.id.localeCompare(b.id),
+      (a, b) => a.created_at_utc.localeCompare(b.created_at_utc) || a.id.localeCompare(b.id),
     );
     return sourceRows.map((b) => {
       let outboxStatus: string | null = null;
@@ -1139,9 +1167,7 @@ function runQuery(state: StateTables, statement: string, values: unknown[]): unk
   }
   if (stmt === normalize(COUNT_OUTBOX_QUEUED)) {
     const status = v(0);
-    const count = [...state.outbox.values()].filter(
-      (o) => o.status === status,
-    ).length;
+    const count = [...state.outbox.values()].filter((o) => o.status === status).length;
     return [{ n: count }];
   }
   if (stmt === 'PRAGMA table_info(outbox)') {
@@ -1165,15 +1191,35 @@ function runQuery(state: StateTables, statement: string, values: unknown[]): unk
     return columns;
   }
   // ── Batch B: Entwürfe ─────────────────────────────────────────────────
+  if (stmt === normalize(SELECT_SYNC_CONFLICT_BY_ID)) {
+    const row = state.syncConflicts.get(v(0));
+    return row === undefined ? [] : [row];
+  }
+  if (stmt === normalize(SELECT_SYNC_CONFLICTS_BY_BOOKING)) {
+    const rows = [...state.syncConflicts.values()]
+      .filter((c) => c.booking_id === v(0))
+      .sort((a, b) => b.created_at_utc.localeCompare(a.created_at_utc) || b.id.localeCompare(a.id));
+    return rows;
+  }
+  if (stmt === normalize(SELECT_SYNC_CONFLICTS_ALL)) {
+    const rows = [...state.syncConflicts.values()].sort(
+      (a, b) => b.created_at_utc.localeCompare(a.created_at_utc) || b.id.localeCompare(a.id),
+    );
+    return rows;
+  }
+  if (stmt === normalize(COUNT_UNRESOLVED_SYNC_CONFLICTS_BY_BOOKING)) {
+    const n = [...state.syncConflicts.values()].filter(
+      (c) => c.booking_id === v(0) && c.resolved_at_utc === null,
+    ).length;
+    return [{ n }];
+  }
   if (stmt === normalize(SELECT_DRAFT_BY_ID)) {
     const row = state.drafts.get(v(0));
     return row === undefined ? [] : [row];
   }
   if (stmt === normalize(SELECT_DRAFTS)) {
     const rows = [...state.drafts.values()].sort(
-      (a, b) =>
-        b.updated_at_utc.localeCompare(a.updated_at_utc) ||
-        b.id.localeCompare(a.id),
+      (a, b) => b.updated_at_utc.localeCompare(a.updated_at_utc) || b.id.localeCompare(a.id),
     );
     return rows;
   }
@@ -1214,9 +1260,7 @@ function runQuery(state: StateTables, statement: string, values: unknown[]): unk
       status: row.status,
     }));
   }
-  throw new Error(
-    `capacitor-sqlite-fake: query unterstützt das Statement nicht: ${statement}`,
-  );
+  throw new Error(`capacitor-sqlite-fake: query unterstützt das Statement nicht: ${statement}`);
 }
 
 /**
@@ -1233,7 +1277,12 @@ export interface CapacitorSqliteMock {
     readonly?: boolean;
     transaction?: boolean;
   }): Promise<void>;
-  query(options: { database: string; statement: string; values?: unknown[]; readonly?: boolean }): Promise<{ values: unknown[] }>;
+  query(options: {
+    database: string;
+    statement: string;
+    values?: unknown[];
+    readonly?: boolean;
+  }): Promise<{ values: unknown[] }>;
   run(options: {
     database: string;
     statement: string;
@@ -1246,7 +1295,10 @@ export interface CapacitorSqliteMock {
   beginTransaction(options: { database: string; readonly?: boolean }): Promise<void>;
   commitTransaction(options: { database: string; readonly?: boolean }): Promise<void>;
   rollbackTransaction(options: { database: string; readonly?: boolean }): Promise<void>;
-  isTransactionActive(options: { database: string; readonly?: boolean }): Promise<{ result: boolean }>;
+  isTransactionActive(options: {
+    database: string;
+    readonly?: boolean;
+  }): Promise<{ result: boolean }>;
 }
 
 /**
@@ -1313,9 +1365,7 @@ export function capacitorSqliteMockFactory(): { CapacitorSQLite: CapacitorSqlite
         // Transaktion (transaction: true) erlaubt — SQLite: „cannot
         // start a transaction within a transaction“.
         if (inTransaction && dbState.manualTxActive) {
-          throw new Error(
-            'cannot start a transaction within a transaction',
-          );
+          throw new Error('cannot start a transaction within a transaction');
         }
         // PRAGMA foreign_keys wirkt nur außerhalb EINES Transaktions-
         // Kontexts (SQLite-Semantik): auch eine manuell offene
@@ -1405,16 +1455,12 @@ export function capacitorSqliteMockFactory(): { CapacitorSQLite: CapacitorSqlite
         //   commitTransaction()-Prüfung „No transaction active“
         const autoTx = options.transaction !== false;
         const txStatement = normalize(options.statement).replace(/;$/, '');
-        const isBegin = /^begin(\s+(immediate|deferred|exclusive))?$/i.test(
-          txStatement,
-        );
+        const isBegin = /^begin(\s+(immediate|deferred|exclusive))?$/i.test(txStatement);
         const isCommit = /^commit(\s+transaction)?$/i.test(txStatement);
         const isRollback = /^rollback(\s+transaction)?$/i.test(txStatement);
         if (autoTx) {
           if (isBegin) {
-            throw new Error(
-              'cannot start a transaction within a transaction',
-            );
+            throw new Error('cannot start a transaction within a transaction');
           }
           if (isCommit || isRollback) {
             // Net-Effekt: keine State-Änderung (die Plugin-Transaktion
@@ -1426,11 +1472,7 @@ export function capacitorSqliteMockFactory(): { CapacitorSQLite: CapacitorSqlite
           // finally zurück).
           const snapshot = takeSnapshot(dbState);
           try {
-            applySet(
-              dbState,
-              { statement: options.statement, values: options.values },
-              true,
-            );
+            applySet(dbState, { statement: options.statement, values: options.values }, true);
           } catch (error) {
             restoreSnapshot(dbState, snapshot);
             throw error;
@@ -1442,9 +1484,7 @@ export function capacitorSqliteMockFactory(): { CapacitorSQLite: CapacitorSqlite
         // offen; der Aufrufer (LocalDatabase) rollt explizit zurück.
         if (isBegin) {
           if (dbState.manualTxActive) {
-            throw new Error(
-              'cannot start a transaction within a transaction',
-            );
+            throw new Error('cannot start a transaction within a transaction');
           }
           dbState.manualTxSnapshot = takeSnapshot(dbState);
           dbState.manualTxActive = true;
@@ -1479,15 +1519,10 @@ export function capacitorSqliteMockFactory(): { CapacitorSQLite: CapacitorSqlite
        * `LocalDatabase.withWriteTransaction` nutzt diese (Review-Befund
        * P1 — keine Steuer-Statements per `run()`).
        */
-      async beginTransaction(options: {
-        database: string;
-        readonly?: boolean;
-      }) {
+      async beginTransaction(options: { database: string; readonly?: boolean }) {
         const conn = dbState.connections.get('RW_' + options.database);
         if (!conn || !conn.opened) {
-          throw new Error(
-            `No available connection for database ${options.database}`,
-          );
+          throw new Error(`No available connection for database ${options.database}`);
         }
         if (dbState.manualTxActive) {
           // Android-Contract (Database.beginTransaction()).
@@ -1496,15 +1531,10 @@ export function capacitorSqliteMockFactory(): { CapacitorSQLite: CapacitorSqlite
         dbState.manualTxSnapshot = takeSnapshot(dbState);
         dbState.manualTxActive = true;
       },
-      async commitTransaction(options: {
-        database: string;
-        readonly?: boolean;
-      }) {
+      async commitTransaction(options: { database: string; readonly?: boolean }) {
         const conn = dbState.connections.get('RW_' + options.database);
         if (!conn || !conn.opened) {
-          throw new Error(
-            `No available connection for database ${options.database}`,
-          );
+          throw new Error(`No available connection for database ${options.database}`);
         }
         if (!dbState.manualTxActive) {
           // Android-Contract (Database.commitTransaction()).
@@ -1514,15 +1544,10 @@ export function capacitorSqliteMockFactory(): { CapacitorSQLite: CapacitorSqlite
         dbState.manualTxActive = false;
         dbState.manualTxSnapshot = null;
       },
-      async rollbackTransaction(options: {
-        database: string;
-        readonly?: boolean;
-      }) {
+      async rollbackTransaction(options: { database: string; readonly?: boolean }) {
         const conn = dbState.connections.get('RW_' + options.database);
         if (!conn || !conn.opened) {
-          throw new Error(
-            `No available connection for database ${options.database}`,
-          );
+          throw new Error(`No available connection for database ${options.database}`);
         }
         if (!dbState.manualTxActive) {
           return; // Android-Contract: no-op ohne aktive Transaktion.
@@ -1531,15 +1556,10 @@ export function capacitorSqliteMockFactory(): { CapacitorSQLite: CapacitorSqlite
         dbState.manualTxActive = false;
         dbState.manualTxSnapshot = null;
       },
-      async isTransactionActive(options: {
-        database: string;
-        readonly?: boolean;
-      }) {
+      async isTransactionActive(options: { database: string; readonly?: boolean }) {
         const conn = dbState.connections.get('RW_' + options.database);
         if (!conn || !conn.opened) {
-          throw new Error(
-            `No available connection for database ${options.database}`,
-          );
+          throw new Error(`No available connection for database ${options.database}`);
         }
         return { result: dbState.manualTxActive };
       },
