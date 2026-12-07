@@ -1,6 +1,40 @@
 # Schritt 10 — Sync von Änderungen und Konflikten
 
-**Status:** aktiv (Branch `step/10-sync-anderungen-konflikte`, neu ab `origin/main` `0ffa4a1` = PR #21 Schritt 9 + PR #22 Schritt-7-Fixes, 23.11.2026) — **Batch 1 fertig und verifiziert (Commit `8db15f0`)**; Batch 2 (mobil: `sync_conflicts` + Überlagerung/Schreibschutz) als Nächstes.
+**Status:** aktiv (Branch `step/10-sync-anderungen-konflikte`, neu ab `origin/main` `0ffa4a1` = PR #21 Schritt 9 + PR #22 Schritt-7-Fixes, 23.11.2026) — **Batch 1 fertig (Commit `8db15f0`) und Batch 2 fertig und verifiziert (Commit s. u.)**; Batch 3 (mobil: SyncService-Integration + UI) als Nächstes.
+
+## Batch 2 — Durchgeführt (Commit `a989e2e`, 07.12.2026)
+
+- **Migration 20261007 (mobil, additive Spalten):** `bookings.base_revision`
+  (INTEGER, NULL = lokaleingabe; pull-seitige Markierung nur vorwärts, nie
+  zurück), `sync_conflicts`-Tabelle (`id`, `booking_id` NULL = nicht
+  buktionsgebunden wie Herkunfts-/Generationskonflikt, `operation_id`,
+  `reason`, `conflict_json`, `created_at_utc`, `resolved_at_utc`) +
+  Index `ix_sync_conflicts_booking`.
+- **`SyncConflictsRepository`:** `record` (idempotent pro Buchung + Grund:
+  ein offener Eintrag, sonst neuer mit `cf-`-Id), `hasUnresolved`,
+  `resolve` (idempotent, `resolved_at_utc`), `list`/`listUnresolved`,
+  `listForBooking`, `listUnresolvedForBooking`. UUID-Helfer nach
+  `db/uuid.ts` extrahiert (gemeinsam mit `BookingsRepository`, kein
+  Verhaltenswechsel).
+- **Schreibschutz (D3):** `BookingsRepository.loadEditable` prüft den
+  ungelösten Konflikteintrag INNERHALB der Schreibtransaktion und wirft
+  `BookingStateError('conflict_locked')` — `update` UND `discard` gesperrt,
+  Check und Write ohne Fenster. `confirmed` bleibt wie bisher gesperrt.
+  Nicht buktionsgebundene Konflikte (booking_id NULL) sperren keine Buchung.
+- **Pull-Übernahme (D4):** `BookingsReadRepository` (nur lesend, neue
+  Facade): `list` (Liste + Outbox-Status + Pool-IDs), `loadWithSplits`
+  (Eingaben-View), `hasUnresolvedConflict` (UI-Anzeige),
+  `applyPulledOverwrite` (markiert `base_revision` NUR vorwärts —
+  keine stille Überschreibung, lokale Eingabe + Outbox bleiben erhalten).
+  Gemeinsame Mapper nach `db/booking-list-mappers.ts` extrahiert.
+- **Tests (echte SQLite, `node:sqlite`-gemocktes Plugin, wie
+  `sync-outbox.spec.ts`):** 10 neue Tests in `conflict-lock.spec.ts`
+  (Sperre update+discard, Nach-Auflösung editierbar, nicht
+  buktionsgebundener Konflikt sperrt nicht, Markierung vorwärts/nie
+  zurück, Liste/Einzel-Lesepfad, Auflösungs-Idempotenz).
+- **Verifikation:** `npx ng test mobile --watch=false`: 334 passed
+  (+10, 0 failed), 1 skipped; `build:mobile` grün; host 142 unverändert;
+  Lint grün.
 
 ## Batch 1 — Durchgeführt (Commit `8db15f0`, 07.12.2026)
 
