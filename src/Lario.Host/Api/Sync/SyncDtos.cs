@@ -86,10 +86,35 @@ public sealed record SyncPushResponse(
     int Revision,
     bool Ack);
 
-/// <summary>Operationstyp-Whitelist des Push-Endpunkts (D5).</summary>
+/// <summary>
+/// Operationstyp-Whitelist des Push-Endpunkts (D5; Schritt 10, Batch 1:
+/// <c>correction</c> und <c>reversal</c> ergänzt). Der Typ bestimmt das
+/// Payload-Shape (siehe <see cref="SyncService"/>):
+/// <list type="bullet">
+/// <item><description><c>expense</c>: <see cref="ExpenseCommand"/>-Shape
+/// (neue Buchung).</description></item>
+/// <item><description><c>correction</c>:
+/// <c>{bookingId, expectedBaseRevision, date?, note?, accountId?,
+/// totalAmount?, splits?, allocations?}</c> — In-place-Korrektur einer
+/// bestehenden Buchung (an <c>CorrectionCommand</c> gekoppelt;
+/// <c>operationId</c> steht im Envelope und wird als
+/// Idempotenzschlüssel der Korrektur-Historie durchgereicht).</description></item>
+/// <item><description><c>reversal</c>:
+/// <c>{id, bookingId, expectedBaseRevision, date, note?}</c> — Storno
+/// einer bestehenden Buchung (an <c>ReversalCommand</c> gekoppelt;
+/// <c>id</c> ist die gerätegenerierte stabile Id der neuen Storno-
+/// Buchung, <c>bookingId</c> das Original). Schritt-10-Entscheidung:
+/// D1-Skizze nannte nur <c>{bookingId, expectedBaseRevision, note?}</c>;
+/// da <c>ReversalSpec</c> Id und Fachdatum verlangt (gerätegenerierte
+/// stabile Id ist Projektregel), werden <c>id</c> und <c>date</c>
+/// Pflichtfelder des reversal-Payloads.</description></item>
+/// </list>
+///</summary>
 public static class SyncOperationType
 {
     public const string Expense = "expense";
+    public const string Correction = "correction";
+    public const string Reversal = "reversal";
 }
 
 // ---------- Bootstrap (Design D4) ----------

@@ -393,7 +393,7 @@ public static class JournalWriteEndpoints
     /// Null-Semantik der Domain); null-Elemente sind ein Schemafehler →
     /// 400 <c>validation_error</c> (Review R1 P2).
     /// </summary>
-    private static IReadOnlyList<T>? OptionalList<T>(IReadOnlyList<T>? list, string field)
+    internal static IReadOnlyList<T>? OptionalList<T>(IReadOnlyList<T>? list, string field)
         where T : class
     {
         return list is null ? null : CheckNoNullElements(list, field);
