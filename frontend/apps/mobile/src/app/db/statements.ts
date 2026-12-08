@@ -308,6 +308,28 @@ export const SELECT_SYNC_CONFLICTS_ALL =
   'SELECT id, booking_id, operation_id, reason, conflict_json, created_at_utc, resolved_at_utc FROM sync_conflicts ORDER BY created_at_utc DESC, id DESC';
 
 /**
+ * Dedup-Vorabfrage (Schritt 10, Batch 3): offener (ungelöster)
+ * Konflikteintrag derselben Buchung mit demselben Grund. Vorhanden
+ * → `SyncConflictsRepository.record` liefert dessen Id zurück, statt
+ * einen neuen Eintrag anzulegen (wiederholte Sync-Läufe erzeugen nicht
+ * jeden Lauf einen neuen Eintrag). Vorabfrage und INSERT laufen in
+ * derselben Schreibtransaktion (kein Check-then-Write-Fenster).
+ */
+export const SELECT_UNRESOLVED_SYNC_CONFLICT_BY_BOOKING_REASON =
+  'SELECT id FROM sync_conflicts WHERE booking_id = ? AND reason = ? AND resolved_at_utc IS NULL LIMIT 1';
+
+/**
+ * Dedup-Vorabfrage für nicht buktionsgebundene Konflikte
+ * (Schritt 10, Batch 3): offener Eintrag mit demselben Grund UND
+ * derselben Operation (NULL-sicher über `IS ?` — das SQLite-Äquivalent
+ * zu `= ?`, das bei NULL nie träfe). Vorhanden → Id zurückgeben,
+ * kein neuer Eintrag. Vorabfrage und INSERT laufen in derselben
+ * Schreibtransaktion.
+ */
+export const SELECT_UNRESOLVED_SYNC_CONFLICT_BY_REASON_OPERATION =
+  'SELECT id FROM sync_conflicts WHERE booking_id IS NULL AND operation_id IS ? AND reason = ? AND resolved_at_utc IS NULL LIMIT 1';
+
+/**
  * Anzahl UNGELÖSTER Konflikteinträge einer Buchung
  * (`resolved_at_utc IS NULL`) — Schreibschutz-Prüfung in
  * `BookingsRepository.loadEditable` (Check und Write laufen in

@@ -11,6 +11,8 @@ import { BookingsRepository } from '../db/bookings.repository';
 import { LocalDatabase } from '../db/local-database';
 import { MetaService } from '../db/meta.service';
 import { SnapshotRepository } from '../db/snapshot.repository';
+import { SyncConflictsRepository } from '../db/sync-conflicts.repository';
+import { BookingsReadRepository } from '../db/bookings-read.repository';
 import type { LocalExpenseInput } from '../db/expense-payload';
 import { SyncConnectionLock } from './sync-connection-lock';
 import { OriginWriteLock } from './origin-write-lock';
@@ -137,7 +139,7 @@ describe('Manuelle Synchronisation mit echter SQLite', () => {
   beforeEach(async () => {
     sqliteDir=mkdtempSync(join(tmpdir(),'lario-sync-service-'));
     sqlite=new DatabaseSync(join(sqliteDir,'mobile.db'));
-    injector=Injector.create({providers:[LocalDatabase,MetaService,SnapshotRepository,BookingsRepository,SyncConnectionLock,OriginWriteLock,SyncService]});
+    injector=Injector.create({providers:[LocalDatabase,MetaService,SnapshotRepository,BookingsRepository,SyncConnectionLock,OriginWriteLock,SyncConflictsRepository,BookingsReadRepository,SyncService]});
     db=injector.get(LocalDatabase); meta=injector.get(MetaService); repo=injector.get(BookingsRepository);
     service=injector.get(SyncService); lock=injector.get(SyncConnectionLock);
     await db.init();
@@ -157,7 +159,7 @@ describe('Manuelle Synchronisation mit echter SQLite', () => {
     for(let i=0;i<20;i++) ids.push(await save());
     const order=(await repo.listSyncable()).map(x=>x.operationId);
     await service.sync();
-    expect(service.result()).toEqual({accepted:20,confirmed:0,rejected:0});
+    expect(service.result()).toEqual({accepted:20,confirmed:0,rejected:0,conflicts:0});
     expect(vi.mocked(SyncEndpointsService.syncPush).mock.calls.map(c=>c[0]?.operationId)).toEqual(order);
     for(const id of ids) expect(await status(id.bookingId)).toBe('confirmed');
     expect(sqlite.prepare('SELECT DISTINCT base_revision FROM bookings').all()).toEqual([{base_revision:1}]);
@@ -170,7 +172,7 @@ describe('Manuelle Synchronisation mit echter SQLite', () => {
     expect(await status(id.bookingId)).toBe('sending');
     const first=vi.mocked(SyncEndpointsService.syncPush).mock.calls[0][0];
     vi.mocked(SyncEndpointsService.syncPush).mockImplementation(request=>ack(request!,'already_processed'));
-    service=Injector.create({providers:[{provide:LocalDatabase,useValue:db},MetaService,SnapshotRepository,BookingsRepository,SyncConnectionLock,OriginWriteLock,SyncService]}).get(SyncService);
+    service=Injector.create({providers:[{provide:LocalDatabase,useValue:db},MetaService,SnapshotRepository,BookingsRepository,SyncConnectionLock,OriginWriteLock,SyncConflictsRepository,BookingsReadRepository,SyncService]}).get(SyncService);
     await service.sync();
     expect(vi.mocked(SyncEndpointsService.syncPush).mock.calls[1][0]).toEqual(first);
     expect(await status(id.bookingId)).toBe('confirmed');
@@ -199,11 +201,13 @@ describe('Manuelle Synchronisation mit echter SQLite', () => {
       vi.mocked(SyncEndpointsService.syncPush).mockRejectedValueOnce(error);
       await service.sync();
       expect(await status(first.bookingId)).toBe('sending');
-      expect(await status(second.bookingId)).toBe('queued');
-      expect(SyncEndpointsService.syncPush).toHaveBeenCalledTimes(1);
-      expect(SyncEndpointsService.syncGetChanges).not.toHaveBeenCalled();
-      expect(service.message()).toContain('Synchronisationskonflikt');
-      expect(service.message()).toContain('Geräteabstimmung');
+      // Neuer Vertrag: der Lauf fährt mit der NÄCHSTEN Operation
+      // fort; `second` ist damit regulär gesendet und bestätigt.
+      expect(await status(second.bookingId)).toBe('confirmed');
+      expect(SyncEndpointsService.syncPush).toHaveBeenCalledTimes(2);
+      expect(service.result()?.conflicts).toBe(1);
+      expect(SyncEndpointsService.syncGetChanges).toHaveBeenCalled();
+      expect(service.message()).toContain('1 Konflikte');
       expect(service.result()?.rejected).toBe(0);
       await expect(repo.discard(first.bookingId)).rejects.toHaveProperty('reason','not_queued');
       await expect(repo.update(first.bookingId,input,now)).rejects.toHaveProperty('reason','not_queued');
@@ -241,6 +245,122 @@ describe('Manuelle Synchronisation mit echter SQLite', () => {
     expect(await meta.get(SYNC_META_KEYS.bootstrapGeneration)).toBe('1');
     expect(await meta.get(SYNC_META_KEYS.cursor)).toBe('4');
     expect(service.message()).toContain('Geräteabstimmung');
+  });
+
+  it('wiederholter 409 im zweiten Lauf: nur EIN offener Konflikteintrag (Dedup)', async () => {
+    const id = await save();
+    expect(await repo.get(id.bookingId)).toMatchObject({ status: 'queued' });
+    const conflict = () => new ApiError({method:'POST',url:'/push'}, {
+      url:'/push',ok:false,status:409,statusText:'Conflict',
+      body:{error:{code:'payload_mismatch',message:'Hostbuchung existiert mit anderem Inhalt'}},
+    }, 'Conflict');
+    // Bewusst als Implementation (nicht rejectedValueOnce): die
+    // beforeEach-Spy-Implementierung würde sonst nach dem ersten
+    // `Once`-Consumer wieder greifen und der zweite Lauf
+    // überraschend ACCEPTEN.
+    // Jeder Sync-Lauf hält den Verbindungs-Lock bis zum `finally`.
+    // Für einen zweiten echten Lauf wird die Instanz neu erzeugt
+    // (wie im bestehenden Neustart-Test — derselbe Mechanismus).
+    vi.mocked(SyncEndpointsService.syncPush).mockImplementation(()=>{throw conflict();});
+    await service.sync();
+    // VOR der Instanz-Neuerzeugung den Lock wieder freigeben: der
+    // erste Lauf hält ihn bis zum `finally` — ein zweiter Lauf auf
+    // der SELBEN Instanz würde sonst still übersprungen.
+    lock.release();
+    service = Injector.create({providers:[{provide:LocalDatabase,useValue:db},MetaService,SnapshotRepository,BookingsRepository,SyncConnectionLock,OriginWriteLock,SyncConflictsRepository,BookingsReadRepository,SyncService]}).get(SyncService);
+    await service.sync();
+    expect(service.result()?.conflicts).toBe(1);
+    const rows = sqlite.prepare("SELECT COUNT(*) AS n FROM sync_conflicts WHERE reason='payload_mismatch' AND resolved_at_utc IS NULL").all() as {n:number}[];
+    expect(rows[0]!.n).toBe(1);
+    expect(service.result()?.conflicts).toBe(1);
+  });
+
+  it('Generationswechsel hält bookungslosen generation_conflict-Eintrag fest', async () => {
+    await meta.set(SYNC_META_KEYS.bootstrapGeneration,'1'); await meta.set(SYNC_META_KEYS.protocolGeneration,'1');
+    vi.mocked(SyncEndpointsService.syncBootstrap).mockResolvedValueOnce(bootstrap(0,2));
+    await service.sync();
+    const rows = sqlite.prepare("SELECT COUNT(*) AS n FROM sync_conflicts WHERE reason='generation_conflict' AND booking_id IS NULL").all() as {n:number}[];
+    expect(rows[0]!.n).toBe(1);
+    // Dedup: ein zweiter Lauf mit derselben Abweichung keinen zweiten Eintrag.
+    await service.sync();
+    const after = sqlite.prepare("SELECT COUNT(*) AS n FROM sync_conflicts WHERE reason='generation_conflict'").all() as {n:number}[];
+    expect(after[0]!.n).toBe(1);
+  });
+
+  it('Pull mit höherer Buchungs-Revision: markiert + revision_conflict-Eintrag; gleiche Revision nichts', async () => {
+    const saved = await save();
+    // Lokale base_revision der Eingabe ist null (nie quittiert) — vor dem
+    // Pull auf 1 setzen, damit die Vergleichslogik greift.
+    sqlite.prepare('UPDATE bookings SET base_revision = 1 WHERE id = ?').run(saved.bookingId);
+    vi.mocked(SyncEndpointsService.syncGetChanges)
+      .mockResolvedValueOnce({cursor:6,complete:true,truncated:false,changes:[{id:6,entityType:'booking',entityId:saved.bookingId,revision:2}]})
+      .mockResolvedValueOnce({cursor:7,complete:true,truncated:false,changes:[{id:7,entityType:'booking',entityId:saved.bookingId,revision:2}]})
+      .mockResolvedValueOnce({cursor:8,complete:true,truncated:false,changes:[{id:8,entityType:'booking',entityId:'fremd',revision:1}]});
+    await service.sync();
+    const marked = sqlite.prepare('SELECT base_revision FROM bookings WHERE id = ?').get(saved.bookingId) as {base_revision:number};
+    expect(marked.base_revision).toBe(2);
+    const conflicts = sqlite.prepare("SELECT COUNT(*) AS n FROM sync_conflicts WHERE reason='revision_conflict' AND booking_id = ?").all(saved.bookingId) as {n:number}[];
+    // Dedup über die beiden Läufe: genau ein Eintrag.
+    expect(conflicts[0]!.n).toBe(1);
+    // Unbekannte Buchung ('fremd'): No-op, keine Konflikteinträge.
+    const fremd = sqlite.prepare("SELECT COUNT(*) AS n FROM sync_conflicts WHERE booking_id = 'fremd'").all() as {n:number}[];
+    expect(fremd[0]!.n).toBe(0);
+    expect(await meta.get(SYNC_META_KEYS.cursor)).toBe('6');
+  });
+
+  it('resubmit: eingefrorene Operation erfolgreich nachgesendet → confirmed + Konflikt aufgelöst', async () => {
+    const conflict = () => new ApiError({method:'POST',url:'/push'}, {
+      url:'/push',ok:false,status:409,statusText:'Conflict',
+      body:{error:{code:'payload_mismatch',message:'Abweichung'}},
+    }, 'Conflict');
+    await save();
+    vi.mocked(SyncEndpointsService.syncPush).mockRejectedValueOnce(conflict());
+    await service.sync();
+    const operation = (await repo.listSyncable())[0]!;
+    // Zweite Sende-Logik-Instanz: der erste Sync-Lauf hat den
+    // Verbindungs-Lock über seinen `finally`-Zweig befreit; die
+    // Wiederverwendung derselben Instanz wäre durch den Lock-
+    // Zustand des Vorlaufs verdeckt.
+    service = Injector.create({providers:[{provide:LocalDatabase,useValue:db},MetaService,SnapshotRepository,BookingsRepository,SyncConnectionLock,OriginWriteLock,SyncConflictsRepository,BookingsReadRepository,SyncService]}).get(SyncService);
+    vi.mocked(SyncEndpointsService.syncPush).mockImplementation(request=>ack(request!,'accepted'));
+    await service.resubmit(operation.operationId);
+    const refreshed = (await repo.listSyncable())[0];
+    expect(refreshed).toBeUndefined(); // confirmed → nicht mehr syncable
+    expect(service.message()).toContain('erneut eingereicht');
+    const unresolved = sqlite.prepare("SELECT COUNT(*) AS n FROM sync_conflicts WHERE resolved_at_utc IS NULL").all() as {n:number}[];
+    expect(unresolved[0]!.n).toBe(0);
+  });
+
+  it('resubmit: erneuter 409 hält Konflikt offen und Buchung eingefroren', async () => {
+    const conflict = () => new ApiError({method:'POST',url:'/push'}, {
+      url:'/push',ok:false,status:409,statusText:'Conflict',
+      body:{error:{code:'payload_mismatch',message:'Abweichung'}},
+    }, 'Conflict');
+    await save();
+    vi.mocked(SyncEndpointsService.syncPush).mockRejectedValueOnce(conflict());
+    await service.sync();
+    const operation = (await repo.listSyncable())[0]!;
+    // Zweite Instanz wie im erfolgreichen Resubmit-Test (Lock-
+    // Zustand des Vorlaufs).
+    service = Injector.create({providers:[{provide:LocalDatabase,useValue:db},MetaService,SnapshotRepository,BookingsRepository,SyncConnectionLock,OriginWriteLock,SyncConflictsRepository,BookingsReadRepository,SyncService]}).get(SyncService);
+    vi.mocked(SyncEndpointsService.syncPush).mockRejectedValueOnce(conflict());
+    await service.resubmit(operation.operationId);
+    expect(service.message()).toContain('Konflikt besteht fort');
+    const unresolved = sqlite.prepare("SELECT COUNT(*) AS n FROM sync_conflicts WHERE resolved_at_utc IS NULL").all() as {n:number}[];
+    expect(unresolved[0]!.n).toBe(1);
+    // Buchung bleibt eingefroren (Status sending, weiter syncable).
+    const still = (await repo.listSyncable())[0];
+    expect(still?.operationId).toBe(operation.operationId);
+  });
+
+  it('resubmit: nicht wiederholbare Operation meldet Hinweis, sendet nichts', async () => {
+    await save();
+    await service.sync(); // → confirmed
+    await service.resubmit('op-unbekannt');
+    expect(service.message()).toBe('Übertragung nicht gefunden oder nicht wiederholbar.');
+    const calls = vi.mocked(SyncEndpointsService.syncPush).mock.calls.length;
+    await service.resubmit('op-unbekannt');
+    expect(vi.mocked(SyncEndpointsService.syncPush).mock.calls.length).toBe(calls);
   });
 
   it('paginiert mit letzter ID und speichert Cursor erst nach vollständigem Pull', async () => {

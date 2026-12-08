@@ -29,6 +29,7 @@ import { BookingStateError, BookingsRepository } from './bookings.repository';
 import { LocalDatabase } from './local-database';
 import { MetaService } from './meta.service';
 import { SnapshotRepository } from './snapshot.repository';
+import { SyncConflictsRepository } from './sync-conflicts.repository';
 import { OriginWriteLock } from '../sync/origin-write-lock';
 import { type LocalExpenseInput } from './expense-payload';
 import { UPDATE_BOOKING_BASE_REVISION } from './statements';
@@ -246,6 +247,7 @@ describe('P1: Outbox-Zustandsmaschine (echte SQLite)', () => {
         MetaService,
         SnapshotRepository,
         BookingsRepository,
+        SyncConflictsRepository,
         OriginWriteLock,
       ],
     });

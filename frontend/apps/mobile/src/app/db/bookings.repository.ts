@@ -15,6 +15,7 @@ import {
 } from './expense-payload';
 import { payloadHash } from './sha256';
 import { ReferenceCatalog, SnapshotRepository } from './snapshot.repository';
+import { SyncConflictsRepository } from './sync-conflicts.repository';
 import { OriginWriteLock } from '../sync/origin-write-lock';
 import { ORIGIN_VERSION_META_KEY, parseOriginVersion } from '../sync/origin-version';
 import {
@@ -130,12 +131,20 @@ export class BookingValidationError extends Error {
  * des Wartens auf die `OriginWriteLock` committet wurde. Die Anlage
  * wird NICHT gespeichert; die UI erhält die Formulardaten und
  * meldet den Konflikt sichtbar.
+ *
+ * Schritt 10 (Batch 3, Vorklärung D1): `bookingId` trägt die
+ * beabsichtigte Buchung, falls sie beim Throw bekannt ist — im
+ * `save`-Pfad ist sie es nicht immer (die Buchung wird erst im
+ * Schreib-Batch erzeugt), daher `null` erlaubt. Der Konflikteintrag
+ * wird von `save()` außerhalb der `OriginWriteLock`-Sektion
+ * geschrieben (Lock-Haltedauer/Verschachtelung), nicht hier.
  */
 export class OriginConflictError extends Error {
   constructor(
     readonly capturedVersion: number,
     readonly currentVersion: number,
     message: string,
+    readonly bookingId: string | null = null,
   ) {
     super(message);
     this.name = 'OriginConflictError';
@@ -382,6 +391,9 @@ export class BookingsRepository {
   private readonly meta = inject(MetaService);
   private readonly snapshotRepository = inject(SnapshotRepository);
   private readonly originWriteLock = inject(OriginWriteLock);
+  // Konflikteintrag für Herkunftskonflikte (Schritt 10, Batch 3).
+  // Zyklusfrei: `SyncConflictsRepository` hängt nur an `LocalDatabase`.
+  private readonly conflicts = inject(SyncConflictsRepository);
 
   /**
    * Serialisiert den Read-Modify-Write-Zyklus von `save` (Zähler lesen
@@ -418,7 +430,36 @@ export class BookingsRepository {
     originVersion?: number,
   ): Promise<{ bookingId: string; operationId: string }> {
     const capturedOrigin = originVersion ?? (await this.currentOriginVersion());
-    const operation = this.saveChain.then(() => this.doSave(input, now, capturedOrigin));
+    const operation = this.saveChain
+      .then(() => this.doSave(input, now, capturedOrigin))
+      // Herkunftskonflikt (Schritt 10, Batch 3, Vorklärung D1): Der
+      // `OriginConflictError`-Throw läuft INNERHALB der
+      // OriginWriteLock-Sektion. Der Konflikteintrag wird hier
+      // AUSSERHALB der Sektion (und der saveChain) geschrieben —
+      // damit bleibt die kritische Sektion schlank und der Eintrag ist
+      // garantiert VOR dem erneuten Throw vorhanden. Kein
+      // Verhaltenswechsel außer dem zusätzlichen Eintrag.
+      .catch((error: unknown) => {
+        if (error instanceof OriginConflictError) {
+          return this.conflicts
+            .record({
+              bookingId: error.bookingId,
+              operationId: null,
+              reason: 'origin_conflict',
+              conflict: {
+                capturedVersion: error.capturedVersion,
+                currentVersion: error.currentVersion,
+              },
+              now: new Date(),
+            })
+            .catch(() => undefined) // Der Konflikt ist der Hauptfehler —
+            // ein Fehler beim Festhalten darf ihn nicht verdecken.
+            .then(() => {
+              throw error;
+            });
+        }
+        throw error;
+      });
     // Die Kette läuft auch bei Fehlern weiter, sonst würden spätere
     // Saves dauerhaft hängen.
     this.saveChain = operation.then(
@@ -765,6 +806,28 @@ export class BookingsRepository {
       }
       return mapOutboxRow(row);
     });
+  }
+
+  /**
+   * Eingefrorene Outbox-Zeile für die erneute Einreichung (Schritt 10,
+   * Batch 3): liefert die Zeile NUR im Status `sending` — der
+   * eingefrorene Sendeinhalt (dieselbe Id, derselbe Hash; Host-
+   * Idempotenz, Design D5). `queued`/`rejected`/`confirmed`/`unknown`
+   * oder eine fehlende Zeile → `null` (nicht wiederholbar).
+   *
+   * Liest die Zeile direkt (statt `prepareSend` aufzusetzen): Ein
+   * `queued`-Auftrag darf hier NICHT erst auf `sending` reserviert
+   * werden — die fachliche Freigabe gehört in den Sync-Pfad
+   * (`prepareSend`), nicht in die Wiederholungs-Abfrage.
+   */
+  async getFrozenOperation(operationId: string): Promise<QueuedSyncOperation | null> {
+    const rows = await this.db.withSerializedRead((db) =>
+      db.query<Record<string, unknown>>(SELECT_OUTBOX_BY_OPERATION, [operationId]),
+    );
+    if (rows.length === 0 || String(rows[0]!['status']) !== 'sending') {
+      return null;
+    }
+    return mapOutboxRow(rows[0]!);
   }
 
   /** Anzahl der noch unsynchronisierten (`queued`) Outbox-Einträge. */

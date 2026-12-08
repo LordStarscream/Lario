@@ -19,6 +19,56 @@
   }
 </section>
 
+<!-- Schritt 10, Batch 3 — Konflikte aus der Synchronisation.
+     Nur bei ungelösten Einträgen sichtbar. -->
+@if (conflicts() !== null && conflicts()!.length > 0) {
+  <section class="entries-conflicts" aria-label="Konflikte" data-testid="conflicts-section">
+    <h2>Konflikte</h2>
+    <ul class="entries-conflicts-list">
+      @for (conflict of conflicts(); track conflict.id) {
+        <li class="entries-conflict" data-testid="conflict-row">
+          <div class="entries-conflict-reason">
+            {{ conflictReasonLabel(conflict.reason) }}
+          </div>
+          <div class="entries-conflict-meta">
+            {{ conflictTimestamp(conflict) }} · {{ conflictBookingLabel(conflict) }}
+          </div>
+          @if (conflictDetail(conflict); as detail) {
+            <p class="entries-conflict-detail">{{ detail }}</p>
+          }
+          <div class="entries-conflict-actions">
+            @if (conflict.reason === 'payload_mismatch' && conflict.operationId !== null) {
+              <button
+                type="button"
+                data-testid="conflict-resubmit"
+                [disabled]="syncService.busy()"
+                (click)="resubmit(conflict.operationId!)"
+              >
+                Erneut einreichen
+              </button>
+            }
+            @if (conflict.bookingId === null) {
+              <button
+                type="button"
+                data-testid="conflict-acknowledge"
+                (click)="acknowledge(conflict.id)"
+              >
+                Als gesehen markieren
+              </button>
+            }
+            @if (conflict.reason === 'revision_conflict') {
+              <p data-testid="conflict-locked">
+                Löschung/Änderung dieser Buchung ist gesperrt, bis die
+                Geräteabstimmung erfolgt.
+              </p>
+            }
+          </div>
+        </li>
+      }
+    </ul>
+  </section>
+}
+
 <!-- Batch E (P5) — Eingaben-Liste. Zoneless: keine manuelle
      Change-Detection; Signale + OnPush. Built-in Control Flow. -->
 @if (notice()) {

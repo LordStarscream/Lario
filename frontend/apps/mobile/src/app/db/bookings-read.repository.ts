@@ -1,5 +1,5 @@
 import { Injectable, inject } from '@angular/core';
-import { LocalDatabase } from './local-database';
+import { LocalDatabase, type LocalDatabaseTransaction } from './local-database';
 import {
   SELECT_BOOKING_BY_ID,
   SELECT_BOOKING_LIST,
@@ -134,10 +134,42 @@ export class BookingsReadRepository {
   }
 
   /**
+   * Pull-Übernahme gebuchter Änderungen (Schritt 10, Batch 3, Design D4):
+   * übernimmt die Server-Revision in die lokale Buchung und hält den
+   * Überlagerungs-Konflikt fest.
+   *
+   * - `'marked'` — `base_revision` wurde auf die Server-Revision
+   *   gesetzt (nur vorwärts) und ein offener `revision_conflict`-
+   *   Eintrag erzeugt/gefunden (Dedup).
+   * - `'up-to-date'` — Server-Revision ≤ lokale `base_revision`
+   *   (`base_revision` NULL = nie quittiert ⇒ jede Server-Revision
+   *   ≥ 1 ist neuer): nichts geschrieben.
+   * - `'unknown'` — Buchung lokal unbekannt: keine Übernahme möglich
+   *   (bewusste Scope-Grenze: kein Download-Endpunkt in Schritt 10).
+   *
+   * Markierung und Konflikteintrag laufen ATOMAR in derselben
+   * Schreibtransaktion (`SyncConflictsRepository.recordWithin` auf dem
+   * fremden Transaktions-Handle — keine verschachtelte Transaktion):
+   * kein Fenster „markiert ohne Konflikt“.
+   */
+  async markPulledBooking(
+    bookingId: string,
+    serverRevision: number,
+    now: Date,
+  ): Promise<'marked' | 'up-to-date' | 'unknown'> {
+    return this.db.withWriteTransaction((tx) =>
+      this.markPulledWithin(tx, bookingId, serverRevision, now),
+    );
+  }
+
+  /**
    * Übernommene (pull-seitig gebuchte) Buchung kennzeichnen
    * (Design D4): `base_revision` auf die Server-Revision setzen,
    * NUR wenn sie neuer ist als die lokale — die lokale Eingabe
-   * (Buchung + Splits + Outbox-Zeile) bleibt unangetastet.
+   * (Buchung + Splits + Outbox-Zeile) bleibt unangetastet. Seit
+   * Schritt 10, Batch 3, hält der Pfad den Überlagerungs-Konflikt
+   * (`revision_conflict`) atomar mit der Markierung fest
+   * (gemeinsame Implementierung mit `markPulledBooking`).
    *
    * Rückgabe `true`, wenn markiert wurde; `false`, wenn die Buchung
    * nicht existiert oder die Server-Revision die lokale nicht über-
@@ -145,26 +177,49 @@ export class BookingsReadRepository {
    * mit älterer Revision).
    */
   async applyPulledOverwrite(bookingId: string, serverRevision: number): Promise<boolean> {
-    return this.db.withWriteTransaction(async (tx) => {
-      const rows = await tx.query<Record<string, unknown>>(SELECT_BOOKING_BY_ID, [bookingId]);
-      if (rows.length === 0) {
-        return false; // Unbekannte Id: nichts zu markieren.
-      }
-      const local = rows[0]!['base_revision'];
-      const localRevision = local === null || local === undefined ? null : Number(local);
-      // Nur vorwärts markieren: lokale Revision unbekannt (null,
-      // lokaleingabe) oder älter als die Server-Revision.
-      if (localRevision !== null && localRevision >= serverRevision) {
-        return false;
-      }
-      await tx.executeSet([
-        {
-          statement: UPDATE_BOOKING_BASE_REVISION,
-          values: [serverRevision, bookingId],
-        },
-      ]);
-      return true;
+    const result = await this.markPulledBooking(bookingId, serverRevision, new Date());
+    return result === 'marked';
+  }
+
+  /**
+   * Gemeinsamer Kern von `markPulledBooking`/`applyPulledOverwrite`
+   * auf einem Transaktions-Handle (Atomarität; Dedup des
+   * Konflikteintrags wie `SyncConflictsRepository.record`: mehrere
+   * Pull-Seiten mit derselben Buchung erzeugen nur einen offenen
+   * Eintrag).
+   */
+  private async markPulledWithin(
+    tx: LocalDatabaseTransaction,
+    bookingId: string,
+    serverRevision: number,
+    now: Date,
+  ): Promise<'marked' | 'up-to-date' | 'unknown'> {
+    const rows = await tx.query<Record<string, unknown>>(SELECT_BOOKING_BY_ID, [bookingId]);
+    if (rows.length === 0) {
+      return 'unknown'; // Unbekannte Id: nichts zu markieren.
+    }
+    const local = rows[0]!['base_revision'];
+    const localRevision = local === null || local === undefined ? null : Number(local);
+    // Nur vorwärts markieren: lokale Revision bereits neuer oder
+    // gleich alt wie die Server-Revision. `null` (Lokaleingabe, nie
+    // quittiert) ist immer älter als eine Server-Revision ≥ 1.
+    if (localRevision !== null && localRevision >= serverRevision) {
+      return 'up-to-date';
+    }
+    await tx.executeSet([
+      {
+        statement: UPDATE_BOOKING_BASE_REVISION,
+        values: [serverRevision, bookingId],
+      },
+    ]);
+    await this.conflicts.recordWithin(tx, {
+      bookingId,
+      operationId: null, // Pull-Ereignis, keine lokale Einreichung.
+      reason: 'revision_conflict',
+      conflict: { localBaseRevision: localRevision, serverRevision },
+      now,
     });
+    return 'marked';
   }
 }
 

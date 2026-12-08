@@ -25,7 +25,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { Injector } from '@angular/core';
 
-import { BookingStateError, BookingsRepository } from './bookings.repository';
+import { BookingsRepository } from './bookings.repository';
 import { BookingsReadRepository } from './bookings-read.repository';
 import { LocalDatabase } from './local-database';
 import { MetaService } from './meta.service';

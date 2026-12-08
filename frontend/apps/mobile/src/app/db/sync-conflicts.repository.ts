@@ -1,11 +1,13 @@
 import { Injectable, inject } from '@angular/core';
-import { LocalDatabase } from './local-database';
+import { LocalDatabase, type LocalDatabaseTransaction } from './local-database';
 import {
   COUNT_UNRESOLVED_SYNC_CONFLICTS_BY_BOOKING,
   INSERT_SYNC_CONFLICT,
   SELECT_SYNC_CONFLICT_BY_ID,
   SELECT_SYNC_CONFLICTS_ALL,
   SELECT_SYNC_CONFLICTS_BY_BOOKING,
+  SELECT_UNRESOLVED_SYNC_CONFLICT_BY_BOOKING_REASON,
+  SELECT_UNRESOLVED_SYNC_CONFLICT_BY_REASON_OPERATION,
   UPDATE_SYNC_CONFLICT_RESOLVED,
 } from './statements';
 import { newId } from './uuid';
@@ -59,7 +61,9 @@ export interface SyncConflictInput {
  * Konfliktspeicher der Synchronisation (Schritt 10, Design D3):
  * ein Eintrag pro Konfliktereignis. Kein stilles Überschreiben, kein
  * Verwerfen — Konflikte bleiben bis zur ausdrücklichen Auflösung
- * (`resolve`) sichtbar.
+ * (`resolve`) sichtbar. Wiederholte Sync-Läufe erzeugen keinen
+ * neuen Eintrag pro Lauf (`record` dedupliziert gegen offene Einträge;
+ * Schritt 10, Batch 3).
  *
  * Der Schreibschutz selbst hängt NICHT an diesem Repository:
  * `BookingsRepository.loadEditable` prüft die Anzahl ungelöster
@@ -78,14 +82,53 @@ export class SyncConflictsRepository {
   private readonly db = inject(LocalDatabase);
 
   /**
-   * Konfliktereignis festhalten und die neue Eintrags-Id zurückgeben.
+   * Konfliktereignis festhalten und die Eintrags-Id zurückgeben.
    * Die Id ist eine Geräte-UUIDv4 (wie die Outbox-/Buchungs-IDs —
    * gerätegeneriert, stabil).
+   *
+   * Dedup (Schritt 10, Batch 3): Wiederholte Sync-Läufe dürfen nicht
+   * jeden Lauf einen neuen Eintrag erzeugen. Vorhanden ist ein
+   * UNGELÖSTER Eintrag mit derselben Buchung und demselben Grund
+   * (`bookingId !== null`), bzw. derselbe Grund und dieselbe
+   * Operation (buchungslose Konflikte, `bookingId === null`), wird
+   * dessen Id zurückgegeben und KEIN neuer Eintrag angelegt.
+   * Vorabfrage und INSERT laufen in EINER Schreibtransaktion (kein
+   * Check-then-Write-Fenster).
    */
   async record(input: SyncConflictInput): Promise<string> {
+    return this.db.withWriteTransaction((tx) => this.recordWithin(tx, input));
+  }
+
+  /**
+   * `record` auf einem fremden Transaktions-Handle (Schritt 10,
+   * Batch 3): Markierung und Konflikteintrag müssen atomar in
+   * DERSelben Schreibtransaktion sein (z. B. Pull-Übernahme in
+   * `BookingsReadRepository.markPulledBooking` — kein Fenster
+   * „markiert ohne Konflikt“). Dedup-Semantik wie `record`.
+   */
+  async recordWithin(
+    tx: LocalDatabaseTransaction,
+    input: SyncConflictInput,
+  ): Promise<string> {
+    // Dedup-Vorabfrage (offene Einträge mit gleichem Schlüssel):
+    // buktionsgebunden → Buchung + Grund; sonst → Grund + Operation
+    // (NULL-sicher über `IS ?`). Vorhanden → bestehende Id, kein INSERT.
+    const dedupStatement =
+      input.bookingId !== null
+        ? SELECT_UNRESOLVED_SYNC_CONFLICT_BY_BOOKING_REASON
+        : SELECT_UNRESOLVED_SYNC_CONFLICT_BY_REASON_OPERATION;
+    const dedupValues =
+      input.bookingId !== null
+        ? [input.bookingId, input.reason]
+        : [input.operationId, input.reason];
+    const existing = await tx.query<{ id: string }>(dedupStatement, dedupValues);
+    const existingId = existing[0]?.['id'];
+    if (existingId !== undefined && existingId !== null) {
+      return String(existingId);
+    }
+
     const id = newId();
-    const nowIso = input.now.toISOString();
-    await this.db.executeSet([
+    await tx.executeSet([
       {
         statement: INSERT_SYNC_CONFLICT,
         values: [
@@ -94,7 +137,7 @@ export class SyncConflictsRepository {
           input.operationId,
           input.reason,
           JSON.stringify(input.conflict),
-          nowIso,
+          input.now.toISOString(),
           null,
         ],
       },
@@ -162,6 +205,26 @@ export class SyncConflictsRepository {
       ]);
       return true;
     });
+  }
+
+  /**
+   * Alle UNGELÖSTEN Konflikte einer Outbox-Operation auflösen
+   * (Schritt 10, Batch 3): erfolgreiche (Wieder-)Einreichung
+   * (`resubmit`) schließt die offenen `payload_mismatch`-Einträge der
+   * Operation — der Host hat den eingefrorenen Inhalt inzwischen
+   * angenommen. Idempotent; `revision_conflict` bleibt bewusst davon
+   * unberührt (Geräteabstimmung, Schritt 17).
+   */
+  async resolveUnresolvedForOperation(operationId: string, now: Date): Promise<void> {
+    const conflicts = (await this.listAll()).filter(
+      (conflict) =>
+        conflict.operationId === operationId &&
+        conflict.resolvedAtUtc === null &&
+        conflict.reason === 'payload_mismatch',
+    );
+    for (const conflict of conflicts) {
+      await this.resolve(conflict.id, now);
+    }
   }
 }
 

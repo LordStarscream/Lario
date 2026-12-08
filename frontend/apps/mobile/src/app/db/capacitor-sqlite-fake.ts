@@ -38,6 +38,8 @@ import {
   SELECT_SYNC_CONFLICT_BY_ID,
   SELECT_SYNC_CONFLICTS_ALL,
   SELECT_SYNC_CONFLICTS_BY_BOOKING,
+  SELECT_UNRESOLVED_SYNC_CONFLICT_BY_BOOKING_REASON,
+  SELECT_UNRESOLVED_SYNC_CONFLICT_BY_REASON_OPERATION,
   UPSERT_DRAFT,
   UPDATE_BOOKING,
   UPDATE_BOOKING_BASE_REVISION,
@@ -1212,6 +1214,40 @@ function runQuery(state: StateTables, statement: string, values: unknown[]): unk
       (c) => c.booking_id === v(0) && c.resolved_at_utc === null,
     ).length;
     return [{ n }];
+  }
+  if (stmt === normalize(SELECT_UNRESOLVED_SYNC_CONFLICT_BY_BOOKING_REASON)) {
+    // Dedup-Vorabfrage (Schritt 10, Batch 3): offener Eintrag mit
+    // gleicher Buchung + Grund, LIMIT 1.
+    const bookingId = v(0);
+    const reason = v(1);
+    for (const conflict of state.syncConflicts.values()) {
+      if (
+        conflict.booking_id === bookingId &&
+        conflict.reason === reason &&
+        conflict.resolved_at_utc === null
+      ) {
+        return [{ id: conflict.id }];
+      }
+    }
+    return [];
+  }
+  if (stmt === normalize(SELECT_UNRESOLVED_SYNC_CONFLICT_BY_REASON_OPERATION)) {
+    // Dedup-Vorabfrage für buktionslose Konflikte (Schritt 10,
+    // Batch 3): NULL-sichere Operation-Prüfung wie SQLite `IS ?`
+    // (null === null trifft).
+    const operationId = values[0] === null || values[0] === undefined ? null : String(values[0]);
+    const reason = v(1);
+    for (const conflict of state.syncConflicts.values()) {
+      if (
+        conflict.booking_id === null &&
+        conflict.operation_id === operationId &&
+        conflict.reason === reason &&
+        conflict.resolved_at_utc === null
+      ) {
+        return [{ id: conflict.id }];
+      }
+    }
+    return [];
   }
   if (stmt === normalize(SELECT_DRAFT_BY_ID)) {
     const row = state.drafts.get(v(0));
