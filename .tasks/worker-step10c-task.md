@@ -12,6 +12,33 @@ wiederholt; der Pull übernimmt gebuchte Server-Änderungen als markierten Schre
 **Sprachkonvention:** Kommunikation/Doku/JSDoc/Kommentare auf Deutsch; Typen/Member/
 Bezeichner auf Englisch (Projektkonvention).
 
+## ⚠ Controller-Vorklärungen (verbindlich, aus Code-Verifikation 8. Dez.)
+
+1. **D1 — `OriginWriteLock`-Sperre (Aufgabe 2.3):** Der `OriginConflictError`-Throw
+   (bookings.repository.ts ~Zeile 514, `doSave` → `originWriteLock.run(...)`) läuft
+   INNERHALB der OriginWriteLock-Sektion. Ein `conflicts.record(...)` VOR dem Throw
+   würde eine DB-Schreibtransaktion mitten in der kritischen Sektion starten — das ist
+   zu riskant (Lock-Haltedauer, Verschachtelungsfragen). **Stattdessen:**
+   `OriginConflictError` um `bookingId` erweitern (im `save`-Pfad beim Throw die
+   beabsichtigte Buchung/-Id ist dort nicht immer vorhanden → `bookingId: null`
+   erlaubt) und den Konflikteintrag **im Aufrufer bzw. in `save()` außerhalb der
+   Sektion** schreiben: `save()` fängt `OriginConflictError`, schreibt den
+   `origin_conflict`-Eintrag via `SyncConflictsRepository.record` und wirft erneut.
+   Damit bleibt die Sektion schlank und der Eintrag ist garantiert vor dem Throw.
+2. **D2 — Bestehender 409-Test MUSS umgeschrieben werden:** `sync.service.spec.ts`
+   hat aktuell einen `it.each(['payload_mismatch','domain_conflict'])`-Test (~Zeile
+   190), der assertiert „Konflikt stoppt den Lauf" (zweite Operation NICHT gesendet,
+   `syncGetChanges` nicht aufgerufen). **Das widerspricht Aufgabe 2.1 (Lauf fährt
+   fort) — dieser Test ist Teil des geänderten Vertrags und darf/muss ersetzt
+   werden** durch: beide Operationen werden gesendet, `result.conflicts === 2`,
+   beide bleiben `sending`, Konflikteinträge erzeugt (Dedup greift im Folgelauf),
+   Meldung enthält Konflikt-Hinweis. Die übrigen Asserts (Sperrung via
+   `BookingStateError('conflict_locked')`, Payload-Einfrierung) bleiben erhalten —
+   ggf. in einen separaten Test aufteilen. Alle anderen bestehenden Tests müssen
+   unverändert grün bleiben.
+3. **D3 — `SyncResult.conflicts`** ist bei `result() === null` (Abort vor Zählern)
+   nicht vorhanden; UI-Endmeldung nur wenn ein Resultat existiert.
+
 ## Ausgangslage (wichtige Dateien, alle im Worktree lesbar)
 
 - `frontend/apps/mobile/src/app/sync/sync.service.ts` — manueller Sync: Bootstrap-Prüfung
@@ -20,6 +47,10 @@ Bezeichner auf Englisch (Projektkonvention).
   `syncGetChanges`, Stammdaten-Änderungen → Bootstrap-Refresh, Cursor nur bei
   `page.complete`). `SyncResult = {accepted, confirmed, rejected}`.
   **Aktuelles 409-Verhalten: `throw` bricht den ganzen Sync ab — das ist hier zu ändern.**
+  Push-Antwort-Handling: `accepted`/`already_processed` + Plausibilitätsprüfung →
+  `markConfirmed`; 400 → `markRejected`; 409 → throw (hierzu D2); 401 → Abbruch.
+  Zwei Generations-throw-Stellen: Start von `sync()` (Server-Generation ≠ lokale) und
+  `pull()`-Bootstrap-Abgleich.
 - `frontend/apps/mobile/src/app/db/sync-conflicts.repository.ts` — API:
   `record({bookingId, operationId, reason, conflict, now})`, `listAll()`,
   `listByBooking()`, `hasUnresolved()`, `resolve(id, now)`.
@@ -30,8 +61,10 @@ Bezeichner auf Englisch (Projektkonvention).
   (markiert `base_revision` nur vorwärts, gibt `boolean` zurück).
 - `frontend/apps/mobile/src/app/db/bookings.repository.ts` — `QueuedSyncOperation`
   (`operationId, deviceId, type, bookingId, payloadJson, payloadHash, expectedBaseRevision,
-  createdAtUtc`), `prepareSend`, `markConfirmed`, `markRejected`, `listSyncable`,
-  `BookingStateError` (inkl. `conflict_locked`), `OriginConflictError`.
+  createdAtUtc`), `prepareSend` (atomare Send-Reservierung: queued→sending, bereits
+  sending → eingefrorener Inhalt zurück), `markConfirmed`, `markRejected`, `listSyncable`,
+  `BookingStateError` (inkl. `conflict_locked`), `OriginConflictError(capturedVersion,
+  currentVersion, message)`.
 - `frontend/apps/mobile/src/app/db/statements.ts` — `SCHEMA_STATEMENTS` enthält bereits
   `sync_conflicts`; Statements für die Konflikttabelle existieren
   (`INSERT_SYNC_CONFLICT`, `SELECT_SYNC_CONFLICTS_ALL`, `UPDATE_SYNC_CONFLICT_RESOLVED` …).
@@ -42,9 +75,9 @@ Bezeichner auf Englisch (Projektkonvention).
   (Zoneless/OnPush, Signale, `data-testid`-Konvention, `syncService`-Signal-Zugriff).
 - `frontend/apps/mobile/src/app/sync/sync.service.spec.ts` — Test-Harness mit **echtem
   SQLite** (`node:sqlite` via `DatabaseSync`, Adapter inline in der Spec,
-  `vi.mock('@capacitor-community/sqlite')`), generierter Client per `vi.spyOn`-Mock.
-  Diese Muster übernehmen; `sync-conflicts.repository.spec.ts` + `conflict-lock.spec.ts`
-  zeigen Fake- und Echt-SQLite-Varianten.
+  `vi.mock('@capacitor-community/sqlite')`), generierter Client per `vi.spyOn`-Mock;
+  409 wird via `ApiError({status:409, body:{error:{code,message}}})` +
+  `mockRejectedValueOnce` simuliert. Diese Muster übernehmen.
 
 **Host-Vertrag (unverändert, nur zur Orientierung — nichts anfassen):**
 `GET /sync/changes` liefert `SyncChangeDto {id, entityType, entityId, revision}`,
@@ -79,24 +112,27 @@ Wiederholte Sync-Läufe dürfen nicht jeden Lauf einen neuen Eintrag erzeugen.
 Alle Änderungen in `sync/sync.service.ts` (plus `SyncResult`); `SyncConflictsRepository`
 injizieren.
 
-1. **409 beim Push** (statt `throw`):
+1. **409 beim Push** (statt `throw`) — Siehe Vorklärung D2 (Test-Umschreibung):
    - `conflicts.record({ bookingId: sent.bookingId, operationId: sent.operationId,
      reason: 'payload_mismatch', conflict: { httpStatus: 409, code, message }, now })`
      (`code`/`message` aus dem Fehler-Body wie im heutigen Handler.)
    - Die Outbox-Operation bleibt `sending` (eingefroren) — **kein** `markRejected`.
-   - `result.conflicts++`; **Sync fährt mit den übrigen Operationen fort.**
+   - `result.conflicts++`; **Sync fährt mit den übrigen Operationen fort** und
+     erreicht `pull()` wie gehabt.
    - `SyncResult` erweitern: `{accepted, confirmed, rejected, conflicts}`;
      Endmeldung: `„X übernommen, Y bestätigt, Z abgelehnt, K Konflikte"` (K nur wenn > 0).
 2. **Generations-/Protokollwechsel** (zwei `throw`-Stellen: Start von `sync()` und
    `pull()`-Bootstrap-Abgleich): VOR dem Throw
    `conflicts.record({ bookingId: null, operationId: null, reason: 'generation_conflict',
    conflict: { …alt/neu… }, now })`. Der Throw bleibt (Sync stoppt, Meldung unchanged).
-3. **Herkunfts-Konflikt im Save-Pfad** (`bookings.repository.ts`, wo `OriginConflictError`
-   geworfen wird): vor dem Throw `conflicts.record({ bookingId: null, operationId: null,
-   reason: 'origin_conflict', conflict: { …Details aus dem Fehler… }, now })`.
-   `SyncConflictsRepository` in `BookingsRepository` injizieren (zyklusfrei:
+3. **Herkunfts-Konflikt im Save-Pfad** — **Umsetzung wie in Vorklärung D1:**
+   `save()` in `bookings.repository.ts` fängt `OriginConflictError` aus der
+   `originWriteLock.run`-Sektion, schreibt VOR dem erneuten Werfen den
+   `origin_conflict`-Eintrag (`SyncConflictsRepository.record`, `bookingId: null`,
+   `operationId: null`, `conflict: {capturedVersion, currentVersion}`) und wirft
+   weiter. `SyncConflictsRepository` in `BookingsRepository` injizieren (zyklusfrei:
    SyncConflictsRepository hängt nur an `LocalDatabase`). Kein Verhaltenswechsel außer
-   dem zusätzlichen Eintrag.
+   dem zusätzlichen Eintrag — die Sektion selbst bleibt unverändert.
 4. **Kein stilles Überschreiben irgendwo**: lokale Daten, Outbox und `confirmed`-Sperrung
    bleiben unverändert; `sending` bleibt eingefroren.
 
@@ -117,6 +153,8 @@ Der Pull erkennt bisher nur Stammdaten-Änderungen. Zusätzlich je Änderung
   - `applyPulledOverwrite` darf intern umgeschrieben werden (Gemeinsames), solange das
     bestehende Verhalten + seine Tests grün bleiben; Markierung und Konflikteintrag
     müssen ATOMAR in derselben Transaktion sein (kein Fenster „markiert ohne Konflikt").
+  - Achtung Dedup: `record` hat jetzt Dedup (Aufgabe 1) — mehrere Pull-Seiten mit
+    derselben Buchung erzeugen nur einen offenen Eintrag.
 - `SyncService.pull()`: für jede Buchungs-Änderung `markPulledBooking(entityId, revision, now)`
   aufrufen; `'unknown'`/`'up-to-date'` sind No-Ops. **Bewusste Scope-Grenze (dokumentieren):**
   Buchungen, die lokal unbekannt sind, werden nicht heruntergeladen (kein Download-Endpunkt
@@ -129,7 +167,9 @@ Der Pull erkennt bisher nur Stammdaten-Änderungen. Zusätzlich je Änderung
 
 - `BookingsRepository.getFrozenOperation(operationId: string): Promise<QueuedSyncOperation | null>`
   — öffentliche Methode; liefert die Outbox-Zeile nur bei Status `sending`
-  (queued/rejected/confirmed/unknown → `null`).
+  (queued/rejected/confirmed/unknown → `null`). Hinweis: `prepareSend` liefert für
+  `sending` bereits den eingefrorenen Inhalt zurück — `getFrozenOperation` kann darauf
+  aufbauen (BookingStateError abfangen → null) oder die Zeile direkt lesen.
 - `SyncService.resubmit(operationId: string): Promise<void>`:
   - Operation laden; fehlt sie → `message`-Signal: „Übertragung nicht gefunden oder nicht
     wiederholbar." (kein Throw).
@@ -177,13 +217,15 @@ Der Pull erkennt bisher nur Stammdaten-Änderungen. Zusätzlich je Änderung
 
 ## Aufgabe 6 — Tests
 
-Erweitern/bestiandte Specs müssen grün bleiben. Neue Tests (Muster der jeweiligen
-bestehenden Specs; DB-Verhalten gegen echtes SQLite wo die Spec es ohnehin nutzt):
+Erweitern; bestehende Specs müssen grün bleiben — **mit der einen Ausnahme D2**
+(der 409-Lauf-Abbruch-Test wird durch den neuen Vertrag ersetzt, nicht stillschweigend
+gelöscht: sein Aussagekern „Payload eingefroren + Schreibschutz" muss in einem
+angePassten Test erhalten bleiben).
 
 1. `sync.service.spec.ts` (echtes SQLite):
    - Push 409 (`payload_mismatch`): Konflikteintrag erzeugt (Buchung + Operation + Grund),
      Operation bleibt `sending`, **zweite Operation im selben Lauf wird trotzdem gesendet**,
-     `result.conflicts === 1`.
+     `result.conflicts === 1`; ggf. zweiter 409 für `domain_conflict` analog.
    - Wiederholter 409 im zweiten Lauf: nur EIN offener Konflikteintrag (Dedup).
    - Generationswechsel: `generation_conflict`-Eintrag (buchungslos) + Sync-Abbruch mit
      Meldung wie bisher.
@@ -220,8 +262,8 @@ bestehenden Specs; DB-Verhalten gegen echtes SQLite wo die Spec es ohnehin nutzt
 cd frontend && npm run lint && npm test && npm run build:mobile
 ```
 
-Alle Tests grün (bestehende + neue). Vor Commit `git status` prüfen: keine .NET-/
-Host-Dateien, keine generated-Dateien. Commit-Message:
+Alle Tests grün (bestehende + neue; D2-Ausnahme Strand). Vor Commit `git status` prüfen:
+keine .NET-/Host-Dateien, keine generated-Dateien. Commit-Message:
 `Schritt 10 Batch 3: SyncService-Verdrahtung, Konflikte-UI, Pull-Übernahme (mobil)` —
 NICHT pushen (Controller entscheidet).
 
