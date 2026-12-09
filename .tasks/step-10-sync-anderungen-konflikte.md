@@ -1,8 +1,29 @@
 # Schritt 10 — Sync von Änderungen und Konflikten
 
-**Status:** aktiv (Branch `step/10-sync-anderungen-konflikte`, neu ab `origin/main` `0ffa4a1` = PR #21 Schritt 9 + PR #22 Schritt-7-Fixes, 23.11.2026) — **Batch 1 fertig (Commit `8db15f0`) und Batch 2 fertig und verifiziert (Commit s. u.)**; Batch 3 (mobil: SyncService-Integration + UI) als Nächstes.
+**Status:** aktiv (Branch `step/10-sync-anderungen-konflikte`, neu ab `origin/main` `0ffa4a1` = PR #21 Schritt 9 + PR #22 Schritt-7-Fixes, 23.11.2026) — **Batches 1–4 fertig**; Batches 1–3 verifiziert (Commits s. u.), Batch 4 (Integration/Abnahme) am 09.12.2026 fertig und verifiziert. Branch gepusht (inkl. Batch 4), PR #23 aktualisiert (wartet auf Nutzer-Merge). Nur noch die echten Gerätetests offen (Blocker: kein Gerät verfügbar).
 
-## Batch 2 — Durchgeführt (Commit `a989e2e`, 07.12.2026)
+## Batch 4 — Durchgeführt (09.12.2026)
+
+- **E2E-Smoke-Tests (Host, echte SQLite):** `tests/Lario.Api.Tests/Step10SyncE2ESmokeApiTests.cs`
+  mit 8 Tests für die vier Abnahmeszenarien:
+  1. Desktop-Korrektur nach Mobil-Push erhöht Revision + schreibt Changelog-Zeile;
+     `baseRevision`/Betrag aktuell (kein stiller Verlust).
+  2. Kategorie-Archivierung erscheint im Changelog (append-only, Anlage erzeugte
+     bereits eine Zeile); Status `archived` sichtbar.
+  3. Ausgabe + Korrektur vor erster Synchronisation geordnet verarbeitet
+     (Rev 1 → 2); Wiederholung idempotent (`already_processed`, D5).
+  4. Wiederholtes Changelog-Lesen idempotent; zukunftweisender Cursor ohne Änderungen.
+- Push-Envelope-Shape wie `Step10SyncOperationTypesApiTests` (Einzel-Operation +
+  `payloadHash`); Session-Korrektur (`POST /api/v1/bookings/{id}/corrections`) wird
+  wie Neuanlage validiert (Einzel-Split trägt die neue Summe).
+- **Abnahmedoku:** `docs/step-10/abnahme-sync-anderungen-konflikte.md`.
+- **Verifikation (09.12.2026, `~/.dotnet/dotnet test`):** 8/8 E2E-Tests bestanden;
+  `Lario.Api.Tests`-Projekt komplett grün (174 Tests, 0 Fehler, 0 übersprungen).
+  Kein Gerüst/Produktivcode geändert — nur Test + Doku.
+- **Noch offen (manuell/Gerät):** echte Android-Abnahmen (Offline-Neustart, LAN/HTTPS,
+  sichtbare Konflikt-Bearbeitung) — kein Gerät verfügbar (Blocker wie Schritt 8/9).
+
+## Batch 2 — Durchgeführt (Commit `f28b6e9`, 07.12.2026)
 
 - **Migration 20261007 (mobil, additive Spalten):** `bookings.base_revision`
   (INTEGER, NULL = lokaleingabe; pull-seitige Markierung nur vorwärts, nie
