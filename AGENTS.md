@@ -24,6 +24,8 @@ Bei dokumentierten Abweichungen gelten die aktuellen Entscheidungen im Implement
 - Nach Neustart oder Kontextkürzung den aktuellen Auftrag, `git diff` und relevante Planabschnitte erneut prüfen. Session-Erinnerung ist kein Beleg für bestandene Tests.
 - Keine lokalen Provider, API-Schlüssel oder globale pi-Konfiguration verändern. Modellwahl bleibt beim Nutzer. Keine LLM-Laufzeit in Lario einbauen.
 - Routineentscheidungen eigenständig treffen. Fehlende Werkzeuge, gesperrte Downloads und nicht verfügbare Gerätetests klar benennen; nicht als erfolgreiche Abnahme darstellen.
+- Anti-Schleife: Derselbe Befehl/dieselbe Prüfung zweimal hintereinander mit identischer Ausgabe ohne Fortschritt → STOPP und Ursache analysieren (Umgebung, Locale, Flaky-Test), nicht wiederholen. Fehlgeschlagene Checks ohne geänderte Ausgangslage (Code, Flags, Umgebung) nie blind wiederholen.
+- Testläufe: .NET-Tests immer `dotnet test Lario.slnx -m:1 -- DIENV.DEFAULT_UI_LANGUAGE=de-DE DIENV.DEFAULT_CULTURE=de-DE` (ohne `DIENV.*`-Flags Fehlschläge durch C/POSIX-Locale, die es nicht gibt — siehe README). Bekannter Flaky: `SyncRaceTests.A7_…` (einmal Wiederholen bei Verdacht).
 
 ## Architektur und Technologie
 

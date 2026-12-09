@@ -54,11 +54,17 @@ frontend/                  Angular-Workspace
 dotnet build Lario.slnx
 dotnet test Lario.slnx
 
-# Hinweis (Umgebung mit zwei .NET-Installationen): Fehlt der Systeminstallation
-# (/usr/share/dotnet) die Microsoft.AspNetCore.App-Runtime, bricht der
-# API-Testhost beim parallelen Solution-Testlauf ab. In diesem Fall:
-#   dotnet test Lario.slnx -m:1   (ein Prozess, nutzt ~/.dotnet)
+# WICHTIG: IMMER -m:1 UND explizite Locale-Settings setzen (PI-Culture/PI-Language
+# auf C/POSIX führen sonst zu Failures, die es nicht gibt — de-DE ist die Ziel-Locale).
+# Ohne diese Flags: Fehlschläge bei Kontostand-/Datumsformat-Tests sind SCHEINFEHLER.
+#   dotnet test Lario.slnx -m:1 -- DIENV.DEFAULT_UI_LANGUAGE=de-DE DIENV.DEFAULT_CULTURE=de-DE
 # oder die Testprojekte einzeln: dotnet test tests/Lario.Api.Tests/Lario.Api.Tests.csproj
+#
+# Bekannter Flaky-Test: Lario.Infrastructure.Tests SyncRaceTests.A7_Simultane
+# Versendung_derselben_OperationId_erzeugt_genau_eine_Buchung — unter Last
+# (parallele Testläufe) kann der SQLite-Busy-Timeout (2 s) greifen; bei
+# Einzelwiederholung grün. Nur bei diesem einen Test als flaky werten, wenn
+# die Wiederholung grün ist — sonst echten Fehler behandeln.
 
 # Frontend: Abhängigkeiten, Lint, Build beider Apps, Tests
 cd frontend

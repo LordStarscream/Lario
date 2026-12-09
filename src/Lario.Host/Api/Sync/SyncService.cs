@@ -21,8 +21,12 @@ namespace Lario.Host.Api.Sync;
 /// Generationen, Cursor und Stammdaten-Snapshot werden in einer kurzen
 /// <b>Read-Transaktion</b> gelesen (kein Restore/Reset kann zwischen den
 /// Feldern greifen); danach Rollback (nur Lesezugriffe).</item>
-/// <item><b>Push</b> (D5): Fachbuchung, SyncOperation-Zeile und
-/// Changelog-Eintrag laufen in <b>einer Transaktion</b>. Idempotenz in
+/// <item><b>Push</b> (D5; Schritt 10: auch <c>correction</c> und
+/// <c>reversal</c>): Fachbuchung/Korrektur/Storno, SyncOperation-Zeile
+/// und Changelog-Eintrag laufen in <b>einer Transaktion</b> (alle Typen
+/// über die bestehenden Anwendungsfälle ExpenseService/
+/// CorrectionService/ReversalService — gleicher DbContext, gleiche
+/// Atomicität und derselbe Changelog-Weg). Idempotenz in
 /// zwei Stufen: (1) Operation-Id-Nachweis (Gerät, OperationId) mit
 /// gleichem kanonischen Payload-Hash → <c>already_processed</c> (neue
 /// Buchung, keine zweite Changelog-Zeile); (2) derselbe Inhalt ohne
@@ -42,6 +46,8 @@ public sealed class SyncService(
     IMasterDataRepository masterData,
     IBookingRepository bookings,
     ExpenseService expenseService,
+    CorrectionService corrections,
+    ReversalService reversals,
     SyncDeviceService devices)
 {
     /// <summary>
@@ -105,7 +111,8 @@ public sealed class SyncService(
     // ---------- Push (Design D5) ----------
 
     /// <summary>
-    /// Verarbeitet eine gepushte Geräteoperation (D5). Siehe Klassendoc zu
+    /// Verarbeitet eine gepushte Geräteoperation (D5; Schritt 10: auch die
+    /// Typen <c>correction</c> und <c>reversal</c>). Siehe Klassendoc zu
     /// Transaktion und den beiden Idempotenz-Stufen.
     /// </summary>
     public async Task<PushResult> PushAsync(string deviceId, SyncPushRequest envelope, CancellationToken ct)
@@ -128,12 +135,12 @@ public sealed class SyncService(
             {
                 if (existing.PayloadHash == canonicalHash)
                 {
-                    var booking = await bookings.FindByIdAsync(existing.BookingId, ct);
+                    var (responseBookingId, revision) =
+                        await ResolveResponseBookingAsync(existing, ct);
                     await transaction.CommitAsync(ct);
                     await devices.TouchLastUsedAsync(deviceId, ct);
                     return new PushResult(
-                        "already_processed", existing.BookingId, protocolGeneration,
-                        booking?.BaseRevision ?? 0, true);
+                        "already_processed", responseBookingId, protocolGeneration, revision, true);
                 }
 
                 await transaction.RollbackAsync(ct);
@@ -142,35 +149,24 @@ public sealed class SyncService(
                     $"OperationId '{envelope.OperationId}' wurde bereits mit anderem Inhalt verarbeitet.");
             }
 
-            // Neue Operation: Fachbuchung + Nachweis + Changelog in einer
-            // Transaktion. Stufe 2 (identischer Inhalt ohne Nachweis) wird
-            // von ExpenseService über ExpectedBaseRevision 0 abgebildet.
-            var result = await expenseService.CreateAsync(ToExpenseSpec(envelope.Payload), ct);
-
-            db.SyncOperations.Add(new SyncOperation
-            {
-                DeviceId = deviceId,
-                OperationId = envelope.OperationId!, // durch ValidateEnvelope garantiert
-                Type = SyncOperationType.Expense,
-                PayloadHash = canonicalHash,
-                PayloadJson = CanonicalJson(envelope.Payload),
-                BookingId = result.Booking.Id,
-                AcceptedAtUtc = DateTime.UtcNow
-            });
-
-            // Changelog (D6): die Buchungs-Zeile legt der Kontext-Override
-            // (LarioDbContext.CollectSyncChanges) in derselben Transaktion
-            // an, in der die Buchung persistiert wird (BookingRepository.
-            // AddAsync, oben in expenseService.CreateAsync). Wiederholungen
-            // (Stufe 1/2) ändern keine Buchungszeile und erzeugen deshalb
-            // keine Zeile. Der Cursor-Counter wird vom Kontext mitgezählt.
+            // Neue Operation: Fachbuchung/Korrektur/Storno + Nachweis +
+            // Changelog in einer Transaktion. Alle drei Typen laufen über
+            // die bestehenden Anwendungsfälle (ExpenseService,
+            // CorrectionService, ReversalService) — dieselbe atomare
+            // Transaktion (gemeinser LarioDbContext) und derselbe
+            // Changelog-Weg über LarioDbContext.CollectSyncChanges.
+            // Stufe 2 (identischer Inhalt ohne Nachweis) wird von den
+            // Anwendungsfällen selbst abgebildet (Expense über
+            // ExpectedBaseRevision 0; Korrektur/Storno über ihre eigene
+            // Idempotenz auf Operation-Id bzw. Storno-Id).
+            var proof = await ApplyOperationAsync(deviceId, envelope, canonicalHash, ct);
             await db.SaveChangesAsync(ct);
             await transaction.CommitAsync(ct);
 
             await devices.TouchLastUsedAsync(deviceId, ct);
             return new PushResult(
-                result.Created ? "accepted" : "already_processed",
-                result.Booking.Id, protocolGeneration, result.Booking.BaseRevision, true);
+                proof.Created ? "accepted" : "already_processed",
+                proof.ResponseBookingId, protocolGeneration, proof.Revision, true);
         }
         catch (DbUpdateException ex)
             when (ex.InnerException is SqliteException sql
@@ -192,13 +188,138 @@ public sealed class SyncService(
                 throw;
             }
 
-            var booking = await bookings.FindByIdAsync(winner.BookingId, ct);
+            var (responseBookingId, revision) = await ResolveResponseBookingAsync(winner, ct);
             await devices.TouchLastUsedAsync(deviceId, ct);
             return new PushResult(
-                "already_processed", winner.BookingId, protocolGeneration,
-                booking?.BaseRevision ?? 0, true);
+                "already_processed", responseBookingId, protocolGeneration, revision, true);
         }
     }
+
+    /// <summary>
+    /// Wendet die Fachoperation des Push-Typs an (innerhalb der offenen
+    /// Transaktion von <see cref="PushAsync"/>) und liefert den
+    /// Idempotenznachweis samt Antwort-Semantik.
+    /// <para>
+    /// Antwort-Semantik (Schritt 10, D2-Prüfpunkt): <b>bookingId</b> ist
+    /// die <i>ziel</i> der Operation (expense: die entstandene Buchung;
+    /// correction: die korrigierte Buchung; reversal: das <i>Original</i>,
+    /// nicht die Storno-Buchung), <b>revision</b> ist dessen aktuelle
+    /// Server-BaseRevision. Die mobile Quittung speist damit weiterhin
+    /// <c>bookings.base_revision</c> aus <c>response.revision</c> — für
+    /// alle drei Typen korrekt. Die Storno-Buchung selbst erreicht das
+    /// Gerät über den Changelog-Pull (Neu-Zeile für die Storno-Buchung +
+    /// Revisions-Zeile für das Original).
+    /// </para>
+    /// </summary>
+    private async Task<AppliedOperation> ApplyOperationAsync(
+        string deviceId, SyncPushRequest envelope, string canonicalHash, CancellationToken ct)
+    {
+        string bookingId;
+        string responseBookingId;
+        int revision;
+        bool created;
+
+        switch (envelope.Type)
+        {
+            case SyncOperationType.Expense:
+            {
+                var result = await expenseService.CreateAsync(ToExpenseSpec(envelope.Payload), ct);
+                bookingId = result.Booking.Id;
+                responseBookingId = result.Booking.Id;
+                revision = result.Booking.BaseRevision;
+                created = result.Created;
+                break;
+            }
+
+            case SyncOperationType.Correction:
+            {
+                var spec = ToCorrectionSpec(envelope);
+                var result = await corrections.CorrectAsync(spec, ct);
+                bookingId = result.Booking.Id;
+                responseBookingId = result.Booking.Id;
+                revision = result.Booking.BaseRevision;
+                created = result.Created;
+                break;
+            }
+
+            case SyncOperationType.Reversal:
+            {
+                var spec = ToReversalSpec(envelope);
+                var result = await reversals.ReverseAsync(spec, ct);
+                bookingId = result.Booking.Id;
+                // Antwort zielt auf das Original (D2): dessen Id und die
+                // frische Server-Revision (innerhalb der Transaktion ist
+                // der aktualisierte Wert schon sichtbar).
+                var original = await bookings.FindByIdAsync(spec.OriginalBookingId, ct)
+                    ?? throw new InvalidReferenceException(
+                        $"Storno '{spec.Id}': das Original '{spec.OriginalBookingId}' " +
+                        "existiert nicht mehr — der Push kann nicht quittiert werden.");
+                responseBookingId = original.Id;
+                revision = original.BaseRevision;
+                created = result.Created;
+                break;
+            }
+
+            default:
+                // Durch ValidateEnvelope ausgeschlossen.
+                throw new LarioDomainException(
+                    $"Unbekannter Operationstyp '{envelope.Type}'.");
+        }
+
+        // Idempotenznachweis (D5): (Gerät, OperationId) eindeutig; der
+        // Changelog-Weg läuft über LarioDbContext.CollectSyncChanges beim
+        // SaveChangesAsync in PushAsync (siehe Klassendoc).
+        db.SyncOperations.Add(new SyncOperation
+        {
+            DeviceId = deviceId,
+            OperationId = envelope.OperationId!, // durch ValidateEnvelope garantiert
+            Type = envelope.Type!,
+            PayloadHash = canonicalHash,
+            PayloadJson = CanonicalJson(envelope.Payload),
+            BookingId = bookingId,
+            AcceptedAtUtc = DateTime.UtcNow
+        });
+
+        return new AppliedOperation(bookingId, responseBookingId, revision, created);
+    }
+
+    /// <summary>
+    /// Löst einen vorhandenen Idempotenznachweis in die Push-Antwort-Semantik
+    /// auf (siehe <see cref="ApplyOperationAsync"/> zu bookingId/revision).
+    /// Für <c>reversal</c> zeigt die Antwort auf das Original der
+    /// hinterlegten Storno-Buchung.
+    /// </summary>
+    private async Task<(string ResponseBookingId, int Revision)> ResolveResponseBookingAsync(
+        SyncOperation operation, CancellationToken ct)
+    {
+        var booking = await bookings.FindByIdAsync(operation.BookingId, ct);
+        if (booking is null)
+        {
+            return (operation.BookingId, 0);
+        }
+
+        if (operation.Type == SyncOperationType.Reversal
+            && booking.ReversesBookingId is { } originalId)
+        {
+            var original = await bookings.FindByIdAsync(originalId, ct);
+            return original is null
+                ? (booking.Id, booking.BaseRevision)
+                : (original.Id, original.BaseRevision);
+        }
+
+        return (booking.Id, booking.BaseRevision);
+    }
+
+    /// <summary>Ergebnis einer angewandten Push-Operation (siehe <see cref="ApplyOperationAsync"/>).</summary>
+    /// <param name="BookingId">Id der vom Nachweis tragenden Buchung (expense/correction: Zielbuchung, reversal: Storno-Buchung).</param>
+    /// <param name="ResponseBookingId">bookingId der Push-Antwort (reversal: das Original).</param>
+    /// <param name="Revision">BaseRevision der Antwort-Buchung nach dieser Operation.</param>
+    /// <param name="Created">true = neu angewendet, false = Idempotenz-Treffer des Anwendungsfalls.</param>
+    private sealed record AppliedOperation(
+        string BookingId,
+        string ResponseBookingId,
+        int Revision,
+        bool Created);
 
     /// <summary>Envelope-Validierung vor der Transaktion (400-Fehlerkanal).</summary>
     private static void ValidateEnvelope(SyncPushRequest envelope)
@@ -208,9 +329,12 @@ public sealed class SyncService(
             throw new LarioDomainException("Die Push-Operation benötigt eine OperationId.");
         }
 
-        if (envelope.Type != SyncOperationType.Expense)
+        if (envelope.Type is not (SyncOperationType.Expense or SyncOperationType.Correction
+                or SyncOperationType.Reversal))
         {
-            throw new LarioDomainException($"Unbekannter Operationstyp '{envelope.Type ?? "<fehlend>"}' (zulässig: expense).");
+            throw new LarioDomainException(
+                $"Unbekannter Operationstyp '{envelope.Type ?? "<fehlend>"}' " +
+                "(zulässig: expense, correction, reversal).");
         }
 
         if (envelope.Payload is null)
@@ -276,6 +400,121 @@ public sealed class SyncService(
             ExpectedBaseRevision = command.ExpectedBaseRevision,
         };
     }
+
+    /// <summary>
+    /// Payload-Shape <c>correction</c> (Schritt 10, D1 — an
+    /// <c>CorrectionCommand</c> gekoppelt): <c>{bookingId,
+    /// expectedBaseRevision, date?, note?, accountId?, totalAmount?,
+    /// splits?, allocations?}</c>. Die Envelope-OperationId wird als
+    /// Idempotenzschlüssel der Korrektur-Historie durchgereicht (derselbe
+    /// Schlüssel wie im <c>POST .../corrections</c>-Endpunkt).
+    /// </summary>
+    internal static CorrectionSpec ToCorrectionSpec(SyncPushRequest envelope)
+    {
+        var payload = DeserializePayload<CorrectionPayloadDto>(
+            envelope.Payload, "Korrektur");
+
+        if (string.IsNullOrWhiteSpace(payload.BookingId))
+        {
+            throw new LarioDomainException(
+                "Das Korrektur-Payload benötigt 'bookingId' (Id der zu korrigierenden Buchung).");
+        }
+
+        return new CorrectionSpec(
+            payload.BookingId,
+            envelope.OperationId!, // durch ValidateEnvelope garantiert
+            payload.ExpectedBaseRevision,
+            payload.Date is null ? null : JournalWriteEndpoints.ParseDate(payload.Date, "date"),
+            payload.Note,
+            payload.AccountId,
+            payload.TotalAmount is null ? null : new Money(payload.TotalAmount.Value),
+            JournalWriteEndpoints.OptionalList(payload.Splits, "splits") is { } splits
+                ? splits.Select(JournalWriteEndpoints.MapSplitSpec).ToList()
+                : null,
+            JournalWriteEndpoints.OptionalList(payload.Allocations, "allocations") is { } allocations
+                ? allocations
+                    .Select(a => new IncomeAllocationSpec(a.PoolId, new Money(a.Amount)))
+                    .ToList()
+                : null);
+    }
+
+    /// <summary>
+    /// Payload-Shape <c>reversal</c> (Schritt 10, D1 — an
+    /// <c>ReversalCommand</c> gekoppelt): <c>{id, bookingId,
+    /// expectedBaseRevision, date, note?}</c>. <c>id</c> ist die
+    /// gerätegenerierte stabile Id der neuen Storno-Buchung
+    /// (Idempotenzschlüssel des Stornos), <c>bookingId</c> das Original.
+    /// </summary>
+    internal static ReversalSpec ToReversalSpec(SyncPushRequest envelope)
+    {
+        var payload = DeserializePayload<ReversalPayloadDto>(
+            envelope.Payload, "Storno");
+
+        if (string.IsNullOrWhiteSpace(payload.Id))
+        {
+            throw new LarioDomainException(
+                "Das Storno-Payload benötigt 'id' (stabile Id der neuen Storno-Buchung).");
+        }
+
+        if (string.IsNullOrWhiteSpace(payload.BookingId))
+        {
+            throw new LarioDomainException(
+                "Das Storno-Payload benötigt 'bookingId' (Id des zu stornierenden Originals).");
+        }
+
+        return new ReversalSpec(
+            payload.Id,
+            payload.BookingId,
+            payload.ExpectedBaseRevision,
+            JournalWriteEndpoints.ParseDate(payload.Date, "date"),
+            payload.Note);
+    }
+
+    /// <summary>
+    /// Roh-JSON-Payload in das typisierte DTO mappen (Web-Defaults,
+    /// siehe <see cref="ToExpenseSpec"/>); Schemafehler → 400
+    /// validation_error, keine Persistenz.
+    /// </summary>
+    private static T DeserializePayload<T>(JsonNode? payload, string operationLabel)
+        where T : class
+    {
+        ArgumentNullException.ThrowIfNull(payload);
+        try
+        {
+            var dto = System.Text.Json.JsonSerializer.Deserialize<T>(
+                payload.ToJsonString(), ExpensePayloadOptions);
+            if (dto is null)
+            {
+                throw new System.Text.Json.JsonException("Payload ist kein Objekt.");
+            }
+
+            return dto;
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            throw new LarioDomainException(
+                $"Das Push-Payload ist kein gültiges {operationLabel}-Objekt (Schemafehler).");
+        }
+    }
+
+    /// <summary>DTO des <c>correction</c>-Payloads (an CorrectionCommand gekoppelt).</summary>
+    private sealed record CorrectionPayloadDto(
+        string? BookingId,
+        int ExpectedBaseRevision,
+        string? Date,
+        string? Note,
+        string? AccountId,
+        long? TotalAmount,
+        IReadOnlyList<ExpenseSplitCommand>? Splits,
+        IReadOnlyList<IncomeAllocationCommand>? Allocations);
+
+    /// <summary>DTO des <c>reversal</c>-Payloads (an ReversalCommand gekoppelt).</summary>
+    private sealed record ReversalPayloadDto(
+        string? Id,
+        string? BookingId,
+        int ExpectedBaseRevision,
+        string? Date,
+        string? Note);
 
     // ---------- Changelog-Pull (Design D6) ----------
 

@@ -1,8 +1,5 @@
 import { Injectable, inject } from '@angular/core';
-import {
-  LocalDatabase,
-  type LocalDatabaseTransaction,
-} from './local-database';
+import { LocalDatabase, type LocalDatabaseTransaction } from './local-database';
 import { MetaService } from './meta.service';
 import {
   OP_SEQ_META_KEY,
@@ -17,15 +14,10 @@ import {
   type LocalSplitInput,
 } from './expense-payload';
 import { payloadHash } from './sha256';
-import {
-  ReferenceCatalog,
-  SnapshotRepository,
-} from './snapshot.repository';
+import { ReferenceCatalog, SnapshotRepository } from './snapshot.repository';
+import { SyncConflictsRepository } from './sync-conflicts.repository';
 import { OriginWriteLock } from '../sync/origin-write-lock';
-import {
-  ORIGIN_VERSION_META_KEY,
-  parseOriginVersion,
-} from '../sync/origin-version';
+import { ORIGIN_VERSION_META_KEY, parseOriginVersion } from '../sync/origin-version';
 import {
   COUNT_OUTBOX_QUEUED,
   DELETE_BOOKING,
@@ -47,6 +39,7 @@ import {
   UPDATE_OUTBOX_PAYLOAD,
   UPDATE_OUTBOX_REJECTED,
   UPDATE_OUTBOX_SENDING,
+  COUNT_UNRESOLVED_SYNC_CONFLICTS_BY_BOOKING,
   selectMetaSet,
   upsertMetaSet,
 } from './statements';
@@ -70,23 +63,12 @@ export const DEVICE_ID_META_KEY = 'device.id';
  */
 export { ORIGIN_VERSION_META_KEY };
 
-/**
- * UUIDv4 (Muster `app/sqlite.service.ts`): `crypto.randomUUID()` im
- * Android-WebView (HTTPS-Kontext); Fallback über
- * `crypto.getRandomValues`, dadurch auf jedem Pfad verfügbar.
- */
-function newId(): string {
-  const cryptoObj = globalThis.crypto;
-  if (cryptoObj?.randomUUID) {
-    return cryptoObj.randomUUID();
-  }
-  const bytes = new Uint8Array(16);
-  cryptoObj.getRandomValues(bytes);
-  bytes[6] = (bytes[6] & 0x0f) | 0x40; // Version 4
-  bytes[8] = (bytes[8] & 0x3f) | 0x80; // Variant 10
-  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
-}
+// UUIDv4-Helfer: gemeinsam mit `SyncConflictsRepository` in `uuid.ts`
+// (Schritt 10, Batch 2) — kein Verhaltenswechsel für die Buchungen.
+import { newId } from './uuid';
+// parsePoolIds: gemeinsam mit `BookingsReadRepository` extrahiert
+// (Schritt 10, Batch 2) — kein Verhaltenswechsel.
+import { parsePoolIds } from './booking-list-mappers';
 
 /**
  * Lokales Buchungs-Repository (Schritt 8, Batch B, Design D2/D5/D7).
@@ -149,12 +131,20 @@ export class BookingValidationError extends Error {
  * des Wartens auf die `OriginWriteLock` committet wurde. Die Anlage
  * wird NICHT gespeichert; die UI erhält die Formulardaten und
  * meldet den Konflikt sichtbar.
+ *
+ * Schritt 10 (Batch 3, Vorklärung D1): `bookingId` trägt die
+ * beabsichtigte Buchung, falls sie beim Throw bekannt ist — im
+ * `save`-Pfad ist sie es nicht immer (die Buchung wird erst im
+ * Schreib-Batch erzeugt), daher `null` erlaubt. Der Konflikteintrag
+ * wird von `save()` außerhalb der `OriginWriteLock`-Sektion
+ * geschrieben (Lock-Haltedauer/Verschachtelung), nicht hier.
  */
 export class OriginConflictError extends Error {
   constructor(
     readonly capturedVersion: number,
     readonly currentVersion: number,
     message: string,
+    readonly bookingId: string | null = null,
   ) {
     super(message);
     this.name = 'OriginConflictError';
@@ -171,7 +161,11 @@ export class BookingStateError extends Error {
       // Schritt 9, Review-Befund P1 (Quittung an gesendeten Inhalt
       // binden):
       | 'payload_conflict'
-      | 'unexpected_status',
+      | 'unexpected_status'
+      // Schritt 10 (Design D3): Buchung hat einen ungelösten
+      // Konflikteintrag — Änderung/Verwerfen gesperrt, Auflösung erst
+      // nach Konfliktbehebung; Daten bleiben erhalten.
+      | 'conflict_locked',
     message: string,
   ) {
     super(message);
@@ -185,12 +179,7 @@ export class BookingStateError extends Error {
  * `update`/`discard` verweigern, Wiederholungen senden denselben Inhalt
  * mit derselben ID (Host-Idempotenz, Design D5).
  */
-export type LocalOutboxStatus =
-  | 'queued'
-  | 'sending'
-  | 'confirmed'
-  | 'rejected'
-  | 'unknown';
+export type LocalOutboxStatus = 'queued' | 'sending' | 'confirmed' | 'rejected' | 'unknown';
 
 /** Eintrag der Eingaben-Liste (Design D2, Outbox-Status mitgeführt). */
 export interface LocalBookingListItem {
@@ -274,9 +263,7 @@ function isValidDate(value: string): boolean {
   const [year, month, day] = value.split('-').map(Number);
   const date = new Date(Date.UTC(year, month - 1, day));
   return (
-    date.getUTCFullYear() === year &&
-    date.getUTCMonth() === month - 1 &&
-    date.getUTCDate() === day
+    date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day
   );
 }
 
@@ -366,14 +353,6 @@ function validateSplitTax(split: LocalSplitInput): void {
   }
 }
 
-/** `pool_ids`-Zeile (Kommakollation) → Array; `null`/leer → `[]`. */
-function parsePoolIds(value: unknown): string[] {
-  if (typeof value !== 'string' || value === '') {
-    return [];
-  }
-  return value.split(',').map((p) => p.trim()).filter((p) => p !== '');
-}
-
 /** Outbox-Status aus der Join-Zeile (null → unknown). */
 function mapOutboxStatus(status: unknown): LocalOutboxStatus {
   if (
@@ -397,8 +376,7 @@ function mapOutboxRow(row: Record<string, unknown>): QueuedSyncOperation {
     payloadJson: String(row['payload']),
     payloadHash: String(row['payload_hash']),
     expectedBaseRevision:
-      row['expected_base_revision'] === null ||
-      row['expected_base_revision'] === undefined
+      row['expected_base_revision'] === null || row['expected_base_revision'] === undefined
         ? null
         : Number(row['expected_base_revision']),
     createdAtUtc: String(row['created_at_utc']),
@@ -413,6 +391,9 @@ export class BookingsRepository {
   private readonly meta = inject(MetaService);
   private readonly snapshotRepository = inject(SnapshotRepository);
   private readonly originWriteLock = inject(OriginWriteLock);
+  // Konflikteintrag für Herkunftskonflikte (Schritt 10, Batch 3).
+  // Zyklusfrei: `SyncConflictsRepository` hängt nur an `LocalDatabase`.
+  private readonly conflicts = inject(SyncConflictsRepository);
 
   /**
    * Serialisiert den Read-Modify-Write-Zyklus von `save` (Zähler lesen
@@ -448,11 +429,37 @@ export class BookingsRepository {
     now: Date,
     originVersion?: number,
   ): Promise<{ bookingId: string; operationId: string }> {
-    const capturedOrigin =
-      originVersion ?? (await this.currentOriginVersion());
-    const operation = this.saveChain.then(
-      () => this.doSave(input, now, capturedOrigin),
-    );
+    const capturedOrigin = originVersion ?? (await this.currentOriginVersion());
+    const operation = this.saveChain
+      .then(() => this.doSave(input, now, capturedOrigin))
+      // Herkunftskonflikt (Schritt 10, Batch 3, Vorklärung D1): Der
+      // `OriginConflictError`-Throw läuft INNERHALB der
+      // OriginWriteLock-Sektion. Der Konflikteintrag wird hier
+      // AUSSERHALB der Sektion (und der saveChain) geschrieben —
+      // damit bleibt die kritische Sektion schlank und der Eintrag ist
+      // garantiert VOR dem erneuten Throw vorhanden. Kein
+      // Verhaltenswechsel außer dem zusätzlichen Eintrag.
+      .catch((error: unknown) => {
+        if (error instanceof OriginConflictError) {
+          return this.conflicts
+            .record({
+              bookingId: error.bookingId,
+              operationId: null,
+              reason: 'origin_conflict',
+              conflict: {
+                capturedVersion: error.capturedVersion,
+                currentVersion: error.currentVersion,
+              },
+              now: new Date(),
+            })
+            .catch(() => undefined) // Der Konflikt ist der Hauptfehler —
+            // ein Fehler beim Festhalten darf ihn nicht verdecken.
+            .then(() => {
+              throw error;
+            });
+        }
+        throw error;
+      });
     // Die Kette läuft auch bei Fehlern weiter, sonst würden spätere
     // Saves dauerhaft hängen.
     this.saveChain = operation.then(
@@ -476,10 +483,9 @@ export class BookingsRepository {
     // „simulated connection failure“) wie im übrigen Anlagepfad,
     // statt „No available connection“ (Test: fehlendes Plugin).
     const rows = await this.db.withSerializedRead((handle) =>
-      handle.query<{ value: string }>(
-        'SELECT value FROM meta WHERE key = ?',
-        [ORIGIN_VERSION_META_KEY],
-      ),
+      handle.query<{ value: string }>('SELECT value FROM meta WHERE key = ?', [
+        ORIGIN_VERSION_META_KEY,
+      ]),
     );
     return parseOriginVersion(rows[0]?.value ?? null);
   }
@@ -549,9 +555,9 @@ export class BookingsRepository {
         throw new OriginConflictError(
           capturedOrigin,
           currentOrigin,
-          'Die Verbindung hat sich während des Speicherns geändert '
-            + '(Hostwechsel). Die Eingabe wurde nicht gespeichert — '
-            + 'bitte prüfen und erneut speichern.',
+          'Die Verbindung hat sich während des Speicherns geändert ' +
+            '(Hostwechsel). Die Eingabe wurde nicht gespeichert — ' +
+            'bitte prüfen und erneut speichern.',
         );
       }
       return this.writeExpense(input, now);
@@ -600,7 +606,18 @@ export class BookingsRepository {
       })),
       {
         statement: INSERT_OUTBOX,
-        values: [operationId, deviceId, 'expense', bookingId, payload, hash, null, 'queued', nowIso, nowIso],
+        values: [
+          operationId,
+          deviceId,
+          'expense',
+          bookingId,
+          payload,
+          hash,
+          null,
+          'queued',
+          nowIso,
+          nowIso,
+        ],
       },
       upsertMetaSet(OP_SEQ_META_KEY, String(seq + 1)),
     ];
@@ -613,11 +630,7 @@ export class BookingsRepository {
    * Payload/Hash ersetzen; die `operationId` bleibt erhalten (der Host
    * hat die Operation nie gesehen). Nicht queued → `not_queued`.
    */
-  async update(
-    bookingId: string,
-    input: LocalExpenseInput,
-    now: Date,
-  ): Promise<void> {
+  async update(bookingId: string, input: LocalExpenseInput, now: Date): Promise<void> {
     // Validierung VOR der Transaktion (rein — kein Datenbankzugriff).
     validateExpense(input);
     // Referenzvalidierung gegen den Snapshot (Batch C, Design D7):
@@ -651,15 +664,7 @@ export class BookingsRepository {
         })),
         {
           statement: UPDATE_OUTBOX_PAYLOAD,
-          values: [
-            payload,
-            hash,
-            'queued',
-            nowIso,
-            operationId,
-            'queued',
-            'rejected',
-          ],
+          values: [payload, hash, 'queued', nowIso, operationId, 'queued', 'rejected'],
         },
       ]);
     });
@@ -709,22 +714,19 @@ export class BookingsRepository {
 
   /** Buchungsdetail mit Splits; `null`, wenn die Buchung fehlt. */
   async get(bookingId: string): Promise<LocalBookingDetail | null> {
-    const bookingRows = await this.db.query<Record<string, unknown>>(
-      SELECT_BOOKING_BY_ID,
-      [bookingId],
-    );
+    const bookingRows = await this.db.query<Record<string, unknown>>(SELECT_BOOKING_BY_ID, [
+      bookingId,
+    ]);
     if (bookingRows.length === 0) {
       return null;
     }
     const booking = bookingRows[0];
-    const splitRows = await this.db.query<Record<string, unknown>>(
-      SELECT_SPLITS_BY_BOOKING,
-      [bookingId],
-    );
-    const outboxRows = await this.db.query<Record<string, unknown>>(
-      SELECT_OUTBOX_BY_BOOKING,
-      [bookingId],
-    );
+    const splitRows = await this.db.query<Record<string, unknown>>(SELECT_SPLITS_BY_BOOKING, [
+      bookingId,
+    ]);
+    const outboxRows = await this.db.query<Record<string, unknown>>(SELECT_OUTBOX_BY_BOOKING, [
+      bookingId,
+    ]);
     return {
       bookingId: String(booking['id']),
       date: String(booking['date']),
@@ -733,10 +735,7 @@ export class BookingsRepository {
       totalAmountCents: Number(booking['total_amount_cents']),
       note: (booking['note'] as string | null) ?? null,
       createdAtUtc: String(booking['created_at_utc']),
-      status:
-        outboxRows.length === 0
-          ? 'unknown'
-          : mapOutboxStatus(outboxRows[0]['status']),
+      status: outboxRows.length === 0 ? 'unknown' : mapOutboxStatus(outboxRows[0]['status']),
       statusReason:
         outboxRows.length === 0
           ? null
@@ -768,10 +767,7 @@ export class BookingsRepository {
    */
   async listSyncable(): Promise<QueuedSyncOperation[]> {
     const rows = await this.db.withSerializedRead((db) =>
-      db.query<Record<string, unknown>>(
-        SELECT_OUTBOX_SYNCABLE,
-        ['queued', 'sending'],
-      ),
+      db.query<Record<string, unknown>>(SELECT_OUTBOX_SYNCABLE, ['queued', 'sending']),
     );
     return rows.map(mapOutboxRow);
   }
@@ -791,10 +787,7 @@ export class BookingsRepository {
    * `rejected`/`unknown` → `BookingStateError('not_queued')`; fehlende
    * Outbox-Zeile → `not_found`.
    */
-  async prepareSend(
-    operationId: string,
-    now: Date,
-  ): Promise<QueuedSyncOperation> {
+  async prepareSend(operationId: string, now: Date): Promise<QueuedSyncOperation> {
     return this.db.withWriteTransaction(async (tx) => {
       const row = await this.loadOutboxByOperation(tx, operationId);
       const status = String(row['status']);
@@ -815,12 +808,31 @@ export class BookingsRepository {
     });
   }
 
+  /**
+   * Eingefrorene Outbox-Zeile für die erneute Einreichung (Schritt 10,
+   * Batch 3): liefert die Zeile NUR im Status `sending` — der
+   * eingefrorene Sendeinhalt (dieselbe Id, derselbe Hash; Host-
+   * Idempotenz, Design D5). `queued`/`rejected`/`confirmed`/`unknown`
+   * oder eine fehlende Zeile → `null` (nicht wiederholbar).
+   *
+   * Liest die Zeile direkt (statt `prepareSend` aufzusetzen): Ein
+   * `queued`-Auftrag darf hier NICHT erst auf `sending` reserviert
+   * werden — die fachliche Freigabe gehört in den Sync-Pfad
+   * (`prepareSend`), nicht in die Wiederholungs-Abfrage.
+   */
+  async getFrozenOperation(operationId: string): Promise<QueuedSyncOperation | null> {
+    const rows = await this.db.withSerializedRead((db) =>
+      db.query<Record<string, unknown>>(SELECT_OUTBOX_BY_OPERATION, [operationId]),
+    );
+    if (rows.length === 0 || String(rows[0]!['status']) !== 'sending') {
+      return null;
+    }
+    return mapOutboxRow(rows[0]!);
+  }
+
   /** Anzahl der noch unsynchronisierten (`queued`) Outbox-Einträge. */
   async countQueued(): Promise<number> {
-    const rows = await this.db.query<{ n: number }>(
-      COUNT_OUTBOX_QUEUED,
-      ['queued'],
-    );
+    const rows = await this.db.query<{ n: number }>(COUNT_OUTBOX_QUEUED, ['queued']);
     return Number(rows[0]?.['n'] ?? 0);
   }
 
@@ -942,14 +954,7 @@ export class BookingsRepository {
       await tx.executeSet([
         {
           statement: UPDATE_OUTBOX_REJECTED,
-          values: [
-            'rejected',
-            reason,
-            now.toISOString(),
-            operationId,
-            'sending',
-            sentPayloadHash,
-          ],
+          values: ['rejected', reason, now.toISOString(), operationId, 'sending', sentPayloadHash],
         },
       ]);
     });
@@ -966,11 +971,8 @@ export class BookingsRepository {
    * (Host-Regel B6): sie ist eine optionale Kennzeichnung, die der
    * Host interpretiert; Format/Konsistenz prüft `validateExpense`.
    */
-  private async validateSnapshotReferences(
-    input: LocalExpenseInput,
-  ): Promise<void> {
-    const catalog: ReferenceCatalog | null =
-      await this.snapshotRepository.referenceCatalog();
+  private async validateSnapshotReferences(input: LocalExpenseInput): Promise<void> {
+    const catalog: ReferenceCatalog | null = await this.snapshotRepository.referenceCatalog();
     if (catalog === null) {
       throw new BookingValidationError(
         'no_snapshot',
@@ -979,10 +981,7 @@ export class BookingsRepository {
     }
     const accountStatus = catalog.accounts.get(input.accountId);
     if (accountStatus === undefined) {
-      throw new BookingValidationError(
-        'unknown_account',
-        `Unbekanntes Konto: ${input.accountId}`,
-      );
+      throw new BookingValidationError('unknown_account', `Unbekanntes Konto: ${input.accountId}`);
     }
     if (accountStatus !== 'active') {
       throw new BookingValidationError(
@@ -993,16 +992,10 @@ export class BookingsRepository {
     for (const split of input.splits) {
       const poolStatus = catalog.pools.get(split.poolId);
       if (poolStatus === undefined) {
-        throw new BookingValidationError(
-          'unknown_pool',
-          `Unbekannter Pool: ${split.poolId}`,
-        );
+        throw new BookingValidationError('unknown_pool', `Unbekannter Pool: ${split.poolId}`);
       }
       if (poolStatus !== 'active') {
-        throw new BookingValidationError(
-          'archived_pool',
-          `Pool ist archiviert: ${split.poolId}`,
-        );
+        throw new BookingValidationError('archived_pool', `Pool ist archiviert: ${split.poolId}`);
       }
       const categoryStatus = catalog.categories.get(split.categoryId);
       if (categoryStatus === undefined) {
@@ -1030,10 +1023,7 @@ export class BookingsRepository {
     tx: LocalDatabaseTransaction,
     operationId: string,
   ): Promise<Record<string, unknown>> {
-    const rows = await tx.query<Record<string, unknown>>(
-      SELECT_OUTBOX_BY_OPERATION,
-      [operationId],
-    );
+    const rows = await tx.query<Record<string, unknown>>(SELECT_OUTBOX_BY_OPERATION, [operationId]);
     if (rows.length === 0) {
       throw new BookingStateError(
         'not_found',
@@ -1056,17 +1046,13 @@ export class BookingsRepository {
     bookingId: string,
     tx: LocalDatabaseTransaction,
   ): Promise<{ operationId: string }> {
-    const bookingRows = await tx.query<Record<string, unknown>>(
-      SELECT_BOOKING_BY_ID,
-      [bookingId],
-    );
+    const bookingRows = await tx.query<Record<string, unknown>>(SELECT_BOOKING_BY_ID, [bookingId]);
     if (bookingRows.length === 0) {
       throw new BookingStateError('not_found', `Buchung ${bookingId} nicht gefunden`);
     }
-    const outboxRows = await tx.query<Record<string, unknown>>(
-      SELECT_OUTBOX_BY_BOOKING,
-      [bookingId],
-    );
+    const outboxRows = await tx.query<Record<string, unknown>>(SELECT_OUTBOX_BY_BOOKING, [
+      bookingId,
+    ]);
     if (outboxRows.length === 0) {
       throw new BookingStateError(
         'not_found',
@@ -1081,6 +1067,22 @@ export class BookingsRepository {
         `Buchung ${bookingId} ist ${String(status)} — nur queued oder rejected darf geändert/verworfen werden`,
       );
     }
+    // Schreibschutz (Schritt 10, Design D3): Ein ungelöster
+    // Konflikteintrag sperrt die Buchung. Die Prüfung läuft mit
+    // dem Folge-Schreib-Batch in derselben Schreibtransaktion —
+    // kein Check-then-Write-Fenster (Projekt-Muster, vgl.
+    // `markConfirmed`). Die Sperrbarkeit leitet sich aus der
+    // Konflikttabelle ab — keine zusätzliche Spalte auf `bookings`.
+    const conflictRows = await tx.query<{ n: number }>(COUNT_UNRESOLVED_SYNC_CONFLICTS_BY_BOOKING, [
+      bookingId,
+    ]);
+    if (Number(conflictRows[0]?.['n'] ?? 0) > 0) {
+      throw new BookingStateError(
+        'conflict_locked',
+        `Buchung ${bookingId} hat einen ungelösten Synchronisations-Konflikt — ` +
+          'Änderung und Verwerfen sind gesperrt, bis der Konflikt aufgelöst ist',
+      );
+    }
     return { operationId };
   }
 }
@@ -1090,10 +1092,7 @@ export class BookingsRepository {
  * sowohl im Payload als auch in der Datenbank. Die `id`-Werte der
  * Eingabe sind Formular-IDs und werden hier ersetzt.
  */
-function normalizeSplitIds(
-  bookingId: string,
-  input: LocalExpenseInput,
-): LocalExpenseInput {
+function normalizeSplitIds(bookingId: string, input: LocalExpenseInput): LocalExpenseInput {
   return {
     ...input,
     splits: input.splits.map((split, index) => ({
@@ -1112,10 +1111,7 @@ function normalizeSplitIds(
  * `!relevant` bleibt NULL — ein nicht relevanter Teilposten trägt
  * keinen gekennzeichneten Teilbetrag.
  */
-function splitInsertValues(
-  split: LocalSplitInput,
-  bookingId: string,
-): (string | number | null)[] {
+function splitInsertValues(split: LocalSplitInput, bookingId: string): (string | number | null)[] {
   const tax = split.tax;
   return [
     split.id,
